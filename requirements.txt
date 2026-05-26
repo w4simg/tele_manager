@@ -1,6 +1,6 @@
 google-genai
 python-dotenv
 ddgs
-python-telegram-bot
+python-telegram-bot[job-queue]
 groq
 yt-dlp
