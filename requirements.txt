@@ -1,0 +1,6 @@
+google-genai
+python-dotenv
+ddgs
+python-telegram-bot
+groq
+yt-dlp
