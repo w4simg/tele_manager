@@ -4,3 +4,6 @@ ddgs
 python-telegram-bot[job-queue]
 groq
 yt-dlp
+requests
+Pillow
+rembg

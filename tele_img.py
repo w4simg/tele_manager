@@ -6,7 +6,13 @@ import io
 import requests
 from urllib.parse import quote
 from concurrent.futures import ThreadPoolExecutor
-from rembg import remove
+try:
+    from rembg import remove
+    HAS_REMBG = True
+except Exception as e:
+    print(f"[Warning] rembg import failed: {e}")
+    HAS_REMBG = False
+    remove = None
 from PIL import Image
 
 from telegram import (
@@ -278,6 +284,10 @@ async def removebg(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if not photo:
         await msg.reply_text("Send an image with caption `/removebg` or reply to an image with `/removebg`!", parse_mode="Markdown")
+        return
+
+    if not HAS_REMBG or remove is None:
+        await msg.reply_text("❌ Background removal is currently disabled on this server setup.")
         return
 
     file = await photo[-1].get_file()
