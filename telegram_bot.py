@@ -1048,11 +1048,16 @@ def main() -> None:
         await load_sticker_pack(app.bot)
         await app.bot.set_my_commands([
             BotCommand("start",        "Reset conversation with Yuno"),
-            BotCommand("help",         "Show all commands"),
+            BotCommand("help",         "Show all available commands"),
             BotCommand("info",         "Show user profile info"),
-            BotCommand("setsticker",   "Set a custom sticker for Yuno to reply with"),
+            BotCommand("setsticker",   "Set custom sticker for Yuno to reply with"),
+            BotCommand("sticker",      "Set custom sticker (alias)"),
             BotCommand("resetsticker", "Reset sticker to default pack"),
             BotCommand("download",     "Download video/audio from link"),
+            BotCommand("dl",           "Download video/audio (alias)"),
+            BotCommand("setchannel",   "Set force sub channel [admin/owner]"),
+            BotCommand("clearchannel", "Disable force sub channel [admin/owner]"),
+            BotCommand("setstartimg",  "Set start image URL [admin/owner]"),
             BotCommand("warn",         "Warn a user [admin only]"),
             BotCommand("mute",         "Mute a user [admin only]"),
             BotCommand("unmute",       "Unmute a user [admin only]"),
@@ -1060,7 +1065,7 @@ def main() -> None:
             BotCommand("ban",          "Ban a user [admin only]"),
             BotCommand("unban",        "Unban a user [admin only]"),
         ])
-        print("Commands registered with Telegram OK")
+        print("All commands registered with Telegram OK")
 
     application.post_init = post_init
     # Inactive check-in repeating job disabled to stop periodic reminder messages
