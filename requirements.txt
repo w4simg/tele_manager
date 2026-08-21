@@ -6,4 +6,3 @@ groq
 yt-dlp
 requests
 Pillow
-rembg

@@ -22,8 +22,6 @@ from telegram.ext import (
 )
 from telegram.constants import ParseMode
 
-import tele_img  # Import the new image handlers
-
 # ─── Config ───────────────────────────────────────────────────────────────────
 load_dotenv()
 
@@ -586,15 +584,6 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "`/warn` \u2014 Manually warn a user\n\n"
         "*Info Commands:*\n"
         "`/info` \u2014 Show user profile info\n\n"
-        "*Image Commands:*\n"
-        "`/imagine [prompt]` \u2014 Generate AI image\n"
-        "`/anime [prompt]` \u2014 Generate anime image\n"
-        "`/realistic [prompt]` \u2014 Generate realistic image\n"
-        "`/logo [prompt]` \u2014 Generate logo\n"
-        "`/hd [prompt]` \u2014 Generate HD image\n"
-        "`/variate [prompt]` \u2014 Create variations\n"
-        "`/removebg` \u2014 Remove background (reply or caption)\n"
-        "`/history` \u2014 View your recent image prompts\n\n"
         "*Download Command:*\n"
         "`/download [url]` \u2014 Download video/audio from YouTube/TikTok/Insta/etc.\n\n"
         "*Sticker Commands:*\n"
@@ -861,8 +850,6 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
             await query.answer(f"\u274c You haven't joined {display_name} yet! Please join first.", show_alert=True)
         return
 
-    await tele_img.button_handler(update, context)
-
 # ─── Welcome handler ──────────────────────────────────────────────────────────
 async def handle_new_member(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     for member in update.message.new_chat_members:
@@ -960,11 +947,6 @@ async def handle_photo_message(update: Update, context: ContextTypes.DEFAULT_TYP
 
     if chat_type == "private" and not await is_user_subscribed(context.bot, msg.from_user.id):
         await prompt_force_sub(update, context)
-        return
-
-    # Check if caption is background removal command
-    if caption.lower().startswith("/removebg"):
-        await tele_img.removebg(update, context)
         return
 
     # Group filter check
@@ -1070,15 +1052,7 @@ def main() -> None:
             BotCommand("info",         "Show user profile info"),
             BotCommand("setsticker",   "Set a custom sticker for Yuno to reply with"),
             BotCommand("resetsticker", "Reset sticker to default pack"),
-            BotCommand("imagine",      "Generate AI image"),
-            BotCommand("anime",        "Generate anime image"),
-            BotCommand("realistic",    "Generate realistic image"),
-            BotCommand("logo",         "Generate logo"),
-            BotCommand("hd",           "Generate HD image"),
-            BotCommand("variate",      "Create image variations"),
             BotCommand("download",     "Download video/audio from link"),
-            BotCommand("removebg",     "Remove background from image"),
-            BotCommand("history",      "View your recent image prompts"),
             BotCommand("warn",         "Warn a user [admin only]"),
             BotCommand("mute",         "Mute a user [admin only]"),
             BotCommand("unmute",       "Unmute a user [admin only]"),
@@ -1108,18 +1082,6 @@ def main() -> None:
     application.add_handler(CommandHandler("setchannel",   cmd_setchannel))
     application.add_handler(CommandHandler("clearchannel", cmd_clearchannel))
     application.add_handler(CommandHandler("setstartimg",  cmd_setstartimg))
-    
-    # Image Handlers from tele_img.py
-    application.add_handler(CommandHandler("imagine", tele_img.imagine))
-    application.add_handler(CommandHandler("img", tele_img.imagine))
-    application.add_handler(CommandHandler("draw", tele_img.imagine))
-    application.add_handler(CommandHandler("anime", tele_img.anime))
-    application.add_handler(CommandHandler("realistic", tele_img.realistic))
-    application.add_handler(CommandHandler("logo", tele_img.logo))
-    application.add_handler(CommandHandler("hd", tele_img.hd))
-    application.add_handler(CommandHandler("variate", tele_img.variate))
-    application.add_handler(CommandHandler("history", tele_img.history))
-    application.add_handler(CommandHandler("removebg", tele_img.removebg))
     application.add_handler(CallbackQueryHandler(handle_callback_query))
 
     application.add_handler(MessageHandler(filters.StatusUpdate.NEW_CHAT_MEMBERS, handle_new_member))
@@ -1128,7 +1090,7 @@ def main() -> None:
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
 
     print("Yuno is online!")
-    print("Primary: Gemini 2.5 Flash | Fallback: Groq (openai/gpt-oss-120b) | Images: Pollinations + Rembg")
+    print("Primary: Gemini 2.5 Flash | Fallback: Groq (openai/gpt-oss-120b)")
     application.run_polling(allowed_updates=Update.ALL_TYPES)
 
 if __name__ == "__main__":
