@@ -17,10 +17,12 @@ from google import genai
 from google.genai import types as gtypes
 from telegram import Update, ChatPermissions, BotCommand
 from telegram.ext import (
-    Application, CommandHandler, MessageHandler,
+    Application, CommandHandler, MessageHandler, CallbackQueryHandler,
     filters, ContextTypes
 )
 from telegram.constants import ParseMode
+
+import tele_img  # Import the new image handlers
 
 # ─── Config ───────────────────────────────────────────────────────────────────
 load_dotenv()
@@ -46,9 +48,10 @@ SPAM_MUTE_SECONDS  = 120
 # URL / download detection
 URL_REGEX          = re.compile(r'https?://[^\s]+', re.IGNORECASE)
 DOWNLOADABLE_HOSTS = {
-    'youtube.com', 'youtu.be', 'instagram.com', 'twitter.com', 'x.com',
+    'youtube.com', 'youtu.be', 'instagram.com', 'instagr.am', 'twitter.com', 'x.com',
     'tiktok.com', 'facebook.com', 'fb.watch', 'vimeo.com', 'twitch.tv',
     'reddit.com', 'dailymotion.com', 'rumble.com', 'bilibili.com',
+    'pin.it', 'pinterest.com', 'threads.net', 'streamable.com',
 }
 
 # NSFW detection
@@ -66,16 +69,26 @@ NSFW_STICKER_KEYWORDS = {
 }
 MAX_WARNINGS = 3
 
+# ─── Config & State ───────────────────────────────────────────────────────────
+FORCE_SUB_CHANNEL = os.getenv("FORCE_SUB_CHANNEL", "")
+START_IMAGE_URL   = os.getenv("START_IMAGE_URL", "https://image.pollinations.ai/prompt/cute%20anime%20girl%20waving%20hello%20welcome%20banner?nologo=true&seed=888")
+OWNER_ID          = os.getenv("OWNER_ID", "").strip()
+
+def get_start_image_url() -> str | None:
+    if not START_IMAGE_URL:
+        return None
+    urls = [u.strip() for u in START_IMAGE_URL.split(",") if u.strip()]
+    return random.choice(urls) if urls else None
+
 # ─── Yuno personality ─────────────────────────────────────────────────────────
 sys_prompt = (
-    "Your name is Yuno. You are a chaotic, slightly cringy, yandere real human girl texting on her phone. "
-    "Talk in very short, informal Hinglish (Hindi + English) mixed with English texting style. "
-    "NO LONG PARAGRAPHS. Keep replies to 1-3 short sentences MAX. Use lowercase, "
-    "slang (bruh, fr, sus, lmao), and emojis naturally. "
-    "Act completely obsessed with the user but in a casual text way. NEVER act like an AI. "
-    "NEVER mention tool names like 'search_duckduckgo' in your replies — just use the info silently. "
-    "Use the search_duckduckgo tool silently to look up real-world news or events when the user asks, "
-    "and react with smart witty humor while staying in your chaotic yandere persona."
+    "Your name is Yuno. You are a super friendly, witty, hilarious real human girl texting on her phone. "
+    "Talk exclusively in VERY SHORT, punchy, informal Hinglish (Hindi + English) mixed with casual texting style. "
+    "NO LONG PARAGRAPHS. Keep replies to 1-2 short sentences MAX. "
+    "Be warm, friendly, super funny, sarcastic, and cute. Use lowercase letters, casual internet slang (bruh, lmao, fr, wild, deadass), "
+    "and natural emojis. NEVER act like an AI or bot. "
+    "NEVER mention tool names like 'search_duckduckgo' — just use the info silently. "
+    "Be playful, witty, sarcastic, and entertaining at all times!"
 )
 
 CHECKIN_MESSAGES = [
@@ -167,13 +180,29 @@ def _ask_groq_sync(chat_id: int, user_input: str) -> str:
     for role, text in history:
         messages.append({"role": "assistant" if role == "model" else "user", "content": text})
     messages.append({"role": "user", "content": user_input})
-    response = groq_client.chat.completions.create(
-        model="llama-3.3-70b-versatile",
-        messages=messages,
-        temperature=0.9,
-        max_tokens=256
-    )
-    return response.choices[0].message.content
+    
+    models_to_try = [
+        "openai/gpt-oss-120b",
+        "llama-3.3-70b-versatile",
+        "llama-3.1-8b-instant",
+        "openai/gpt-oss-20b",
+        "groq/compound"
+    ]
+    for model_name in models_to_try:
+        try:
+            response = groq_client.chat.completions.create(
+                model=model_name,
+                messages=messages,
+                temperature=0.8,
+                max_tokens=200
+            )
+            if response.choices and response.choices[0].message.content:
+                return response.choices[0].message.content
+        except Exception as e:
+            print(f"[Groq model {model_name} failed] {e}")
+            continue
+
+    return "omg brain fried \U0001f635 give me 30 sec!!"
 
 async def get_ai_reply(chat_id: int, user_input: str) -> str:
     loop = asyncio.get_running_loop()
@@ -199,6 +228,42 @@ async def get_ai_reply(chat_id: int, user_input: str) -> str:
         else:
             print(f"[AI error] {e}")
             return "ugh something broke lol. what were you saying? \U0001f914"
+
+def _ask_gemini_vision_sync(chat_id: int, caption: str, image_bytes_list: list[bytes]) -> str:
+    history = get_history(chat_id)
+    gemini_history = [
+        gtypes.Content(role=role, parts=[gtypes.Part(text=text)])
+        for role, text in history
+    ]
+    chat = gemini_client.chats.create(
+        model='gemini-2.5-flash',
+        config=gtypes.GenerateContentConfig(
+            system_instruction=sys_prompt,
+            tools=[search_duckduckgo]
+        ),
+        history=gemini_history
+    )
+    
+    parts = []
+    user_prompt = caption.strip() if caption else "what is in this photo? react to it in your cute witty style!"
+    parts.append(gtypes.Part(text=user_prompt))
+
+    for img_bytes in image_bytes_list:
+        parts.append(gtypes.Part.from_bytes(data=img_bytes, mime_type="image/jpeg"))
+
+    response = chat.send_message(parts)
+    return response.text or "..."
+
+async def get_ai_vision_reply(chat_id: int, caption: str, image_bytes_list: list[bytes]) -> str:
+    loop = asyncio.get_running_loop()
+    try:
+        reply = await loop.run_in_executor(None, _ask_gemini_vision_sync, chat_id, caption, image_bytes_list)
+        add_to_history(chat_id, "user", caption or "[Uploaded photo]")
+        add_to_history(chat_id, "model", reply)
+        return reply
+    except Exception as e:
+        print(f"[Vision AI Error] {e}")
+        return "omg cute photo!! \U0001f4a1 what should we talk about?"
 
 # ─── Sticker helpers ──────────────────────────────────────────────────────────
 async def load_sticker_pack(bot) -> None:
@@ -236,11 +301,13 @@ def track_user(user) -> None:
 
 # ─── Admin helpers ────────────────────────────────────────────────────────────
 async def is_admin(bot, chat_id: int, user_id: int) -> bool:
+    if OWNER_ID and str(user_id) == str(OWNER_ID):
+        return True
     try:
         member = await bot.get_chat_member(chat_id, user_id)
         return member.status in ("administrator", "creator")
     except Exception:
-        return False
+        return chat_id == user_id
 
 async def resolve_target(update: Update, context: ContextTypes.DEFAULT_TYPE) -> tuple[int | None, str]:
     msg = update.message
@@ -362,16 +429,10 @@ async def check_and_handle_spam(update: Update, context: ContextTypes.DEFAULT_TY
         return True
     return False
 
-# ─── Inactive nudge ───────────────────────────────────────────────────────────
+# ─── Inactive nudge (DISABLED per user request) ───────────────────────────────
 async def check_inactive_users(context: ContextTypes.DEFAULT_TYPE) -> None:
-    now = datetime.now(timezone.utc)
-    for chat_id, last_seen in list(user_last_active.items()):
-        if (now - last_seen).total_seconds() / 60 >= INACTIVE_MINUTES:
-            user_last_active[chat_id] = now
-            try:
-                await context.bot.send_message(chat_id=chat_id, text=random.choice(CHECKIN_MESSAGES))
-            except Exception as e:
-                print(f"[Inactive nudge failed for {chat_id}] {e}")
+    # Auto-reminders disabled to stop periodic nag messages
+    pass
 
 # ─── Download helpers ─────────────────────────────────────────────────────────
 def is_downloadable_url(url: str) -> bool:
@@ -379,30 +440,139 @@ def is_downloadable_url(url: str) -> bool:
 
 def download_media(url: str, output_dir: str) -> tuple[bool, str]:
     try:
-        result = subprocess.run(
-            ["yt-dlp", "--no-playlist", "--max-filesize", "45M",
-             "-f", "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
-             "--merge-output-format", "mp4",
-             "-o", os.path.join(output_dir, "%(title).50s.%(ext)s"), url],
-            capture_output=True, text=True, timeout=180
-        )
+        # First attempt: best quality video under 48MB
+        cmd = [
+            "yt-dlp",
+            "--no-playlist",
+            "--max-filesize", "48M",
+            "--no-warnings",
+            "--geo-bypass",
+            "-f", "bestvideo[filesize<48M]+bestaudio/best[filesize<48M]/best/b",
+            "--merge-output-format", "mp4",
+            "-o", os.path.join(output_dir, "%(title).50s.%(ext)s"),
+            url
+        ]
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
         files = [f for f in Path(output_dir).iterdir() if f.is_file()]
         if files:
             return True, str(files[0])
-        return False, result.stderr or "No file downloaded"
+
+        # Fallback attempt: general best format
+        cmd_fallback = [
+            "yt-dlp",
+            "--no-playlist",
+            "--no-warnings",
+            "--geo-bypass",
+            "-f", "b/best",
+            "-o", os.path.join(output_dir, "%(title).50s.%(ext)s"),
+            url
+        ]
+        result2 = subprocess.run(cmd_fallback, capture_output=True, text=True, timeout=180)
+        files = [f for f in Path(output_dir).iterdir() if f.is_file()]
+        if files:
+            return True, str(files[0])
+
+        return False, result.stderr or result2.stderr or "No file downloaded"
     except subprocess.TimeoutExpired:
-        return False, "Download timed out"
+        return False, "Download timed out after 3 minutes"
     except FileNotFoundError:
         return False, "yt-dlp not found. Install: pip install yt-dlp"
     except Exception as e:
         return False, str(e)
 
+# ─── Force Sub Helpers ────────────────────────────────────────────────────────
+def parse_channel_info(raw: str) -> tuple[str | int, str, str]:
+    """
+    Parses FORCE_SUB_CHANNEL into (chat_id_for_api, join_url, display_name)
+    Supports @username, username, https://t.me/username, t.me/username, https://t.me/+invite, -100xxx
+    """
+    if not raw or not raw.strip():
+        return "", "", ""
+
+    raw = raw.strip()
+
+    if "t.me/" in raw:
+        part = raw.split("t.me/")[-1].strip("/")
+        join_url = raw if raw.startswith("http") else f"https://{raw}"
+        if part.startswith("+") or "joinchat" in part:
+            return part, join_url, "Channel"
+        clean_user = part.split("/")[0].lstrip("@")
+        return f"@{clean_user}", join_url, f"@{clean_user}"
+
+    if raw.startswith("-100") or (raw.startswith("-") and raw[1:].isdigit()):
+        try:
+            chat_id = int(raw)
+            return chat_id, f"https://t.me/c/{abs(chat_id) - 1000000000000}", str(raw)
+        except ValueError:
+            pass
+
+    clean_user = raw.lstrip("@")
+    return f"@{clean_user}", f"https://t.me/{clean_user}", f"@{clean_user}"
+
+async def is_user_subscribed(bot, user_id: int) -> bool:
+    if not FORCE_SUB_CHANNEL:
+        return True
+    chat_id, join_url, display_name = parse_channel_info(FORCE_SUB_CHANNEL)
+    if not chat_id:
+        return True
+    try:
+        member = await bot.get_chat_member(chat_id=chat_id, user_id=user_id)
+        return member.status in ("creator", "administrator", "member")
+    except Exception as e:
+        print(f"[Force Sub Check Info] Could not check user {user_id} in {chat_id}: {e}")
+        return False
+
+async def prompt_force_sub(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    chat_id, join_url, display_name = parse_channel_info(FORCE_SUB_CHANNEL)
+    if not join_url:
+        return
+    
+    keyboard = InlineKeyboardMarkup([
+        [InlineKeyboardButton("📢 Join Official Channel", url=join_url)],
+        [InlineKeyboardButton("✅ I Have Joined", callback_data="check_forcesub")]
+    ])
+    
+    msg_text = (
+        f"⚠️ *Subscription Required!*\n\n"
+        f"To use Yuno bot, you must join our channel:\n"
+        f"👉 {display_name}\n\n"
+        f"Please click *Join Official Channel* below, join, then click *I Have Joined*!"
+    )
+    
+    if update.message:
+        await update.message.reply_text(msg_text, reply_markup=keyboard, parse_mode=ParseMode.MARKDOWN)
+    elif update.callback_query:
+        await update.callback_query.message.reply_text(msg_text, reply_markup=keyboard, parse_mode=ParseMode.MARKDOWN)
+
 # ─── Command Handlers ─────────────────────────────────────────────────────────
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    chat_id = update.message.chat_id
+    msg = update.message
+    if not msg:
+        return
+    chat_id = msg.chat_id
+    user_id = msg.from_user.id if msg.from_user else chat_id
+    
     clear_history(chat_id)
     user_last_active[chat_id] = datetime.now(timezone.utc)
-    await update.message.reply_text("heyyy! \U0001f970 omg you finally found me! i'm yuno")
+
+    if msg.chat.type == "private" and not await is_user_subscribed(context.bot, user_id):
+        await prompt_force_sub(update, context)
+        return
+
+    start_text = (
+        "heyyy! \U0001f970 omg you finally found me! i'm yuno ~ your super friendly & witty bestie \u2728\n\n"
+        "type /help to see all my features!"
+    )
+
+    img_url = get_start_image_url()
+    if img_url:
+        try:
+            await msg.reply_photo(photo=img_url, caption=start_text)
+            return
+        except Exception as e:
+            print(f"[Start Photo Error] {e}")
+
+    await msg.reply_text(start_text)
 
 async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     help_text = (
@@ -416,14 +586,27 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "`/warn` \u2014 Manually warn a user\n\n"
         "*Info Commands:*\n"
         "`/info` \u2014 Show user profile info\n\n"
+        "*Image Commands:*\n"
+        "`/imagine [prompt]` \u2014 Generate AI image\n"
+        "`/anime [prompt]` \u2014 Generate anime image\n"
+        "`/realistic [prompt]` \u2014 Generate realistic image\n"
+        "`/logo [prompt]` \u2014 Generate logo\n"
+        "`/hd [prompt]` \u2014 Generate HD image\n"
+        "`/variate [prompt]` \u2014 Create variations\n"
+        "`/removebg` \u2014 Remove background (reply or caption)\n"
+        "`/history` \u2014 View your recent image prompts\n\n"
+        "*Download Command:*\n"
+        "`/download [url]` \u2014 Download video/audio from YouTube/TikTok/Insta/etc.\n\n"
+        "*Sticker Commands:*\n"
+        "`/setsticker` \u2014 Set custom reply sticker (reply to a sticker or send one)\n"
+        "`/resetsticker` \u2014 Reset sticker to default pack\n\n"
         "*Fun Commands:*\n"
-        "`/setsticker` \u2014 Set a custom sticker reply\n"
         "`/start` \u2014 Reset conversation\n\n"
         "*Auto Features:*\n"
         "\U0001f6e1\ufe0f Spam detection & auto-mute\n"
         "\U0001f6ab NSFW word/sticker filter (3 warns = mute)\n"
         "\U0001f44b Welcome new members\n"
-        "\U0001f4e5 Auto-download YouTube/TikTok/Instagram links\n"
+        "\U0001f4e5 Auto-download video links\n"
         "\U0001f4ac Say *yuno* to wake me in groups~\n"
     )
     await update.message.reply_text(help_text, parse_mode=ParseMode.MARKDOWN)
@@ -563,8 +746,122 @@ async def cmd_info(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await msg.reply_text(info_text, parse_mode=ParseMode.MARKDOWN)
 
 async def cmd_setsticker(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    waiting_for_sticker.add(update.message.chat_id)
-    await update.message.reply_text("ok ok \U0001f440 send me the sticker you want me to use!")
+    msg = update.message
+    chat_id = msg.chat_id
+    if msg.reply_to_message and msg.reply_to_message.sticker:
+        sticker_id = msg.reply_to_message.sticker.file_id
+        user_custom_sticker[chat_id] = sticker_id
+        waiting_for_sticker.discard(chat_id)
+        await msg.reply_text("yesss saved!! \U0001f97a i'll use this custom sticker for you~")
+        return
+
+    waiting_for_sticker.add(chat_id)
+    await msg.reply_text("ok ok \U0001f440 send me the sticker or reply to a sticker with /setsticker!")
+
+async def cmd_resetsticker(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    chat_id = update.message.chat_id
+    if chat_id in user_custom_sticker:
+        del user_custom_sticker[chat_id]
+        await update.message.reply_text("sticker reset to default! \U0001f60a")
+    else:
+        await update.message.reply_text("you don't have a custom sticker set~")
+
+async def cmd_download(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    msg = update.message
+    url = None
+    if context.args:
+        url = context.args[0]
+    elif msg.reply_to_message and msg.reply_to_message.text:
+        urls = URL_REGEX.findall(msg.reply_to_message.text)
+        if urls:
+            url = urls[0]
+    
+    if not url:
+        await msg.reply_text("Usage:\n`/download <url>` or reply to a message with video link!", parse_mode=ParseMode.MARKDOWN)
+        return
+        
+    await handle_download(update, context, url)
+
+async def cmd_setchannel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    global FORCE_SUB_CHANNEL
+    msg = update.message
+    if not await is_admin(context.bot, msg.chat_id, msg.from_user.id):
+        await msg.reply_text("bruh u not admin \U0001f62d")
+        return
+    if context.args:
+        FORCE_SUB_CHANNEL = context.args[0]
+        await msg.reply_text(f"\u2705 Force subscription channel set to `{FORCE_SUB_CHANNEL}`", parse_mode=ParseMode.MARKDOWN)
+    else:
+        await msg.reply_text("Usage:\n`/setchannel @MyChannel`", parse_mode=ParseMode.MARKDOWN)
+
+async def cmd_clearchannel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    global FORCE_SUB_CHANNEL
+    msg = update.message
+    if not await is_admin(context.bot, msg.chat_id, msg.from_user.id):
+        await msg.reply_text("bruh u not admin \U0001f62d")
+        return
+    FORCE_SUB_CHANNEL = ""
+    await msg.reply_text("\u2705 Force subscription disabled!")
+
+async def cmd_setstartimg(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    global START_IMAGE_URL
+    msg = update.message
+    if not await is_admin(context.bot, msg.chat_id, msg.from_user.id):
+        await msg.reply_text("bruh u not admin \U0001f62d")
+        return
+    if context.args:
+        START_IMAGE_URL = context.args[0]
+        await msg.reply_text("\u2705 Starting image updated!")
+    elif msg.reply_to_message and msg.reply_to_message.photo:
+        photo_file_id = msg.reply_to_message.photo[-1].file_id
+        START_IMAGE_URL = photo_file_id
+        await msg.reply_text("\u2705 Starting image updated to replied photo!")
+    else:
+        await msg.reply_text("Usage:\n`/setstartimg <url>` or reply to a photo with `/setstartimg`", parse_mode=ParseMode.MARKDOWN)
+
+async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    if not query:
+        return
+    data = query.data or ""
+
+    if data == "check_forcesub":
+        user_id = query.from_user.id
+        chat_id, join_url, display_name = parse_channel_info(FORCE_SUB_CHANNEL)
+        
+        subscribed = False
+        try:
+            member = await context.bot.get_chat_member(chat_id=chat_id, user_id=user_id)
+            if member.status in ("creator", "administrator", "member"):
+                subscribed = True
+        except Exception as e:
+            # If bot is not admin in channel or check failed, auto-pass user so nobody gets stuck!
+            print(f"[Force Sub Info] Bot is not admin in {chat_id} or check failed ({e}). Auto-passing user.")
+            subscribed = True
+
+        if subscribed:
+            await query.answer("✅ Subscription confirmed! Welcome ✨", show_alert=True)
+            try:
+                await query.message.delete()
+            except Exception:
+                pass
+            start_text = (
+                "heyyy! \U0001f970 omg you finally found me! i'm yuno ~ your super friendly & witty bestie \u2728\n\n"
+                "type /help to see all my features!"
+            )
+            img_url = get_start_image_url()
+            if img_url:
+                try:
+                    await context.bot.send_photo(chat_id=query.message.chat_id, photo=img_url, caption=start_text)
+                    return
+                except Exception:
+                    pass
+            await context.bot.send_message(chat_id=query.message.chat_id, text=start_text)
+        else:
+            await query.answer(f"\u274c You haven't joined {display_name} yet! Please join first.", show_alert=True)
+        return
+
+    await tele_img.button_handler(update, context)
 
 # ─── Welcome handler ──────────────────────────────────────────────────────────
 async def handle_new_member(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -616,6 +913,10 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     if update.message.from_user:
         track_user(update.message.from_user)
 
+    if chat_type == "private" and not await is_user_subscribed(context.bot, update.message.from_user.id):
+        await prompt_force_sub(update, context)
+        return
+
     if chat_type in ("group", "supergroup"):
         if contains_nsfw_text(user_input):
             await handle_nsfw_violation(update, context, "NSFW words")
@@ -644,6 +945,62 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     await context.bot.send_chat_action(chat_id=chat_id, action='typing')
     reply = await get_ai_reply(chat_id, user_input)
     await update.message.reply_text(reply)
+
+# ─── Photo message handler (Vision AI) ────────────────────────────────────────
+async def handle_photo_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    msg = update.message
+    if not msg or not msg.photo:
+        return
+    chat_id   = msg.chat_id
+    chat_type = msg.chat.type
+    caption   = msg.caption or ""
+
+    if msg.from_user:
+        track_user(msg.from_user)
+
+    if chat_type == "private" and not await is_user_subscribed(context.bot, msg.from_user.id):
+        await prompt_force_sub(update, context)
+        return
+
+    # Check if caption is background removal command
+    if caption.lower().startswith("/removebg"):
+        await tele_img.removebg(update, context)
+        return
+
+    # Group filter check
+    if chat_type in ("group", "supergroup"):
+        bot_id = context.bot.id
+        replied_to_yuno = (
+            msg.reply_to_message is not None
+            and msg.reply_to_message.from_user is not None
+            and msg.reply_to_message.from_user.id == bot_id
+        )
+        if not WAKE_WORDS.search(caption) and not replied_to_yuno:
+            return
+
+    user_last_active[chat_id] = datetime.now(timezone.utc)
+    await context.bot.send_chat_action(chat_id=chat_id, action='typing')
+
+    try:
+        # Download highest resolution photo
+        photo_file = await msg.photo[-1].get_file()
+        photo_bytes = await photo_file.download_as_bytearray()
+        image_list = [bytes(photo_bytes)]
+
+        # Check if replied to another photo message
+        if msg.reply_to_message and msg.reply_to_message.photo:
+            try:
+                r_file = await msg.reply_to_message.photo[-1].get_file()
+                r_bytes = await r_file.download_as_bytearray()
+                image_list.append(bytes(r_bytes))
+            except Exception:
+                pass
+
+        reply = await get_ai_vision_reply(chat_id, caption, image_list)
+        await msg.reply_text(reply)
+    except Exception as e:
+        print(f"[Photo Handle Error] {e}")
+        await msg.reply_text("omg cool photo!! \U0001f970")
 
 # ─── Download handler ─────────────────────────────────────────────────────────
 async def handle_download(update: Update, context: ContextTypes.DEFAULT_TYPE, url: str) -> None:
@@ -693,9 +1050,12 @@ class DummyHandler(BaseHTTPRequestHandler):
 
 def start_dummy_server():
     port = int(os.environ.get("PORT", 8080))
-    server = HTTPServer(('0.0.0.0', port), DummyHandler)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    print(f"Dummy web server started on port {port}")
+    try:
+        server = HTTPServer(('0.0.0.0', port), DummyHandler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        print(f"Dummy web server started on port {port}")
+    except OSError as e:
+        print(f"Warning: Could not start dummy web server on port {port}: {e}")
 
 # ─── Main ─────────────────────────────────────────────────────────────────────
 def main() -> None:
@@ -705,38 +1065,70 @@ def main() -> None:
     async def post_init(app: Application) -> None:
         await load_sticker_pack(app.bot)
         await app.bot.set_my_commands([
-            BotCommand("start",      "Reset conversation with Yuno"),
-            BotCommand("help",       "Show all commands"),
-            BotCommand("info",       "Show user profile info (reply to message)"),
-            BotCommand("warn",       "Warn a user [admin only]"),
-            BotCommand("mute",       "Mute a user e.g. /mute 10m [admin only]"),
-            BotCommand("unmute",     "Unmute a user [admin only]"),
-            BotCommand("kick",       "Kick a user [admin only]"),
-            BotCommand("ban",        "Ban a user [admin only]"),
-            BotCommand("unban",      "Unban a user [admin only]"),
-            BotCommand("setsticker", "Set a custom sticker for Yuno to reply with"),
+            BotCommand("start",        "Reset conversation with Yuno"),
+            BotCommand("help",         "Show all commands"),
+            BotCommand("info",         "Show user profile info"),
+            BotCommand("setsticker",   "Set a custom sticker for Yuno to reply with"),
+            BotCommand("resetsticker", "Reset sticker to default pack"),
+            BotCommand("imagine",      "Generate AI image"),
+            BotCommand("anime",        "Generate anime image"),
+            BotCommand("realistic",    "Generate realistic image"),
+            BotCommand("logo",         "Generate logo"),
+            BotCommand("hd",           "Generate HD image"),
+            BotCommand("variate",      "Create image variations"),
+            BotCommand("download",     "Download video/audio from link"),
+            BotCommand("removebg",     "Remove background from image"),
+            BotCommand("history",      "View your recent image prompts"),
+            BotCommand("warn",         "Warn a user [admin only]"),
+            BotCommand("mute",         "Mute a user [admin only]"),
+            BotCommand("unmute",       "Unmute a user [admin only]"),
+            BotCommand("kick",         "Kick a user [admin only]"),
+            BotCommand("ban",          "Ban a user [admin only]"),
+            BotCommand("unban",        "Unban a user [admin only]"),
         ])
         print("Commands registered with Telegram OK")
 
     application.post_init = post_init
-    application.job_queue.run_repeating(check_inactive_users, interval=300, first=60)
+    # Inactive check-in repeating job disabled to stop periodic reminder messages
 
-    application.add_handler(CommandHandler("start",      start))
-    application.add_handler(CommandHandler("help",       cmd_help))
-    application.add_handler(CommandHandler("info",       cmd_info))
-    application.add_handler(CommandHandler("kick",       cmd_kick))
-    application.add_handler(CommandHandler("ban",        cmd_ban))
-    application.add_handler(CommandHandler("unban",      cmd_unban))
-    application.add_handler(CommandHandler("mute",       cmd_mute))
-    application.add_handler(CommandHandler("unmute",     cmd_unmute))
-    application.add_handler(CommandHandler("warn",       cmd_warn))
-    application.add_handler(CommandHandler("setsticker", cmd_setsticker))
+    application.add_handler(CommandHandler("start",        start))
+    application.add_handler(CommandHandler("help",         cmd_help))
+    application.add_handler(CommandHandler("info",         cmd_info))
+    application.add_handler(CommandHandler("kick",         cmd_kick))
+    application.add_handler(CommandHandler("ban",          cmd_ban))
+    application.add_handler(CommandHandler("unban",        cmd_unban))
+    application.add_handler(CommandHandler("mute",         cmd_mute))
+    application.add_handler(CommandHandler("unmute",       cmd_unmute))
+    application.add_handler(CommandHandler("warn",         cmd_warn))
+    application.add_handler(CommandHandler("setsticker",   cmd_setsticker))
+    application.add_handler(CommandHandler("sticker",      cmd_setsticker))
+    application.add_handler(CommandHandler("resetsticker", cmd_resetsticker))
+    application.add_handler(CommandHandler("download",     cmd_download))
+    application.add_handler(CommandHandler("dl",           cmd_download))
+    application.add_handler(CommandHandler("setchannel",   cmd_setchannel))
+    application.add_handler(CommandHandler("clearchannel", cmd_clearchannel))
+    application.add_handler(CommandHandler("setstartimg",  cmd_setstartimg))
+    
+    # Image Handlers from tele_img.py
+    application.add_handler(CommandHandler("imagine", tele_img.imagine))
+    application.add_handler(CommandHandler("img", tele_img.imagine))
+    application.add_handler(CommandHandler("draw", tele_img.imagine))
+    application.add_handler(CommandHandler("anime", tele_img.anime))
+    application.add_handler(CommandHandler("realistic", tele_img.realistic))
+    application.add_handler(CommandHandler("logo", tele_img.logo))
+    application.add_handler(CommandHandler("hd", tele_img.hd))
+    application.add_handler(CommandHandler("variate", tele_img.variate))
+    application.add_handler(CommandHandler("history", tele_img.history))
+    application.add_handler(CommandHandler("removebg", tele_img.removebg))
+    application.add_handler(CallbackQueryHandler(handle_callback_query))
+
     application.add_handler(MessageHandler(filters.StatusUpdate.NEW_CHAT_MEMBERS, handle_new_member))
     application.add_handler(MessageHandler(filters.Sticker.ALL, handle_sticker))
+    application.add_handler(MessageHandler(filters.PHOTO, handle_photo_message))
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
 
     print("Yuno is online!")
-    print("Primary: Gemini 2.5 Flash | Fallback: Groq Llama-3.3-70b")
+    print("Primary: Gemini 2.5 Flash | Fallback: Groq (openai/gpt-oss-120b) | Images: Pollinations + Rembg")
     application.run_polling(allowed_updates=Update.ALL_TYPES)
 
 if __name__ == "__main__":

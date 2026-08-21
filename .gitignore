@@ -2,3 +2,7 @@
 __pycache__/
 *.pyc
 downloads_tmp/
+history.json
+*.png
+*.jpg
+tmp_*
