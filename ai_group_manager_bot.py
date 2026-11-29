@@ -26,6 +26,7 @@ import time
 from collections import OrderedDict
 from pathlib import Path
 
+import aiohttp
 from aiohttp import web
 from dotenv import load_dotenv
 from groq import AsyncGroq
@@ -66,6 +67,8 @@ API_HASH = os.getenv("TELEGRAM_API_HASH", "").strip()
 STRING_SESSION = os.getenv("TELEGRAM_STRING_SESSION", "").strip()
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
 START_IMAGE_URL = os.getenv("START_IMAGE_URL", "").strip()
+TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+ADMIN_USERNAME = os.getenv("ADMIN_USERNAME", "w4simg").strip().lstrip("@")
 
 STATE_FILE = Path("userbot_state.json")
 SESSION_FILE = "yuno_userbot"
@@ -193,7 +196,7 @@ def evaluate_dm_action(
 
     entry = tracker.setdefault(
         chat_id,
-        {"warned": False, "ai_count": 0, "post_limit_count": 0},
+        {"warned": False, "ai_count": 0, "post_limit_count": 0, "rude_count": 0, "urgent_notified": False},
     )
 
     if warn_enabled and not entry["warned"]:
@@ -304,6 +307,21 @@ def get_warn_message() -> str:
     return DEFAULT_WARN_TEMPLATE.format(owner=owner_display_name)
 
 
+URGENT_REGEX = re.compile(r"\b(urgent|emergency|asap|hospital|accident|help me|please call|too urgent)\b", re.IGNORECASE)
+RUDE_REGEX = re.compile(
+    r"\b(fuck|fucking|bitch|asshole|bastard|chutiya|madarchod|bhenchod|bhosdike|gaand|randi|harami|stfu|shut up|idiot|stupid|loser)\b",
+    re.IGNORECASE,
+)
+
+
+def extract_flags(reply_text: str, user_text: str = "") -> tuple[str, bool, bool]:
+    """Extracts and strips [URGENT] and [RUDE] tags from AI reply, with keyword fallback."""
+    is_urgent = "[URGENT]" in reply_text.upper() or bool(URGENT_REGEX.search(user_text))
+    is_rude = "[RUDE]" in reply_text.upper() or bool(RUDE_REGEX.search(user_text))
+    cleaned = re.sub(r"\[(?:URGENT|RUDE)\]", "", reply_text, flags=re.IGNORECASE).strip()
+    return cleaned, is_urgent, is_rude
+
+
 def build_system_prompt(is_saved_messages: bool = False, extra_note: str = "") -> str:
     prompt = state.get("custom_persona") or DEFAULT_SYSTEM_PROMPT.format(owner=owner_display_name)
     if state.get("afk_reason"):
@@ -312,6 +330,12 @@ def build_system_prompt(is_saved_messages: bool = False, extra_note: str = "") -
         prompt += (
             f"\nNOTE: You are currently chatting directly with your master ({owner_display_name}) in Saved Messages. "
             "Be extra affectionate, loyal, helpful, and fun."
+        )
+    else:
+        prompt += (
+            "\nSIGNAL TAGS (append at the very end ONLY when applicable, never explain them):\n"
+            "- If the user's message is genuinely URGENT or an emergency, append `[URGENT]`.\n"
+            "- If the user is being rude, abusive, or insulting, append `[RUDE]`."
         )
     if extra_note:
         prompt += f"\n{extra_note}"
@@ -442,6 +466,84 @@ async def generate_string_session() -> None:
         session_str = client.session.save()
         print("\n✅ Login successful! Copy this into your .env as TELEGRAM_STRING_SESSION:\n")
         print(f"TELEGRAM_STRING_SESSION={session_str}\n")
+
+
+# ─── Lightweight Bot API Personal-Use Notice (/start -> Contact Admin) ───────
+async def run_personal_notice_bot() -> None:
+    """
+    Runs a tiny aiohttp Bot API poller if TELEGRAM_BOT_TOKEN is set.
+    Replies to /start (or any DM to the bot) with a personal-use-only notice
+    and an inline button redirecting to @ADMIN_USERNAME.
+    """
+    if not TELEGRAM_BOT_TOKEN:
+        return
+
+    base_url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}"
+    notice_text = (
+        "✨ *This bot is for private, personal use only.*\n\n"
+        "It is a dedicated AI assistant configured exclusively for its owner.\n"
+        f"If you'd like access or want your own setup, please contact the admin below 👇"
+    )
+    reply_markup = {
+        "inline_keyboard": [
+            [{"text": f"💬 Contact Admin (@{ADMIN_USERNAME})", "url": f"https://t.me/{ADMIN_USERNAME}"}]
+        ]
+    }
+
+    offset = 0
+    logger.info(f"Personal-use Bot API notice responder started (admin=@{ADMIN_USERNAME})")
+    async with aiohttp.ClientSession() as http:
+        # Flush old pending updates on startup
+        try:
+            async with http.get(f"{base_url}/getUpdates", params={"offset": -1, "timeout": 0}, timeout=10) as resp:
+                data = await resp.json()
+                if data.get("ok") and data.get("result"):
+                    offset = data["result"][-1]["update_id"] + 1
+        except Exception:
+            pass
+
+        while True:
+            try:
+                async with http.get(
+                    f"{base_url}/getUpdates",
+                    params={"offset": offset, "timeout": 25, "allowed_updates": '["message"]'},
+                    timeout=35,
+                ) as resp:
+                    if resp.status == 409:
+                        logger.warning("Bot API polling conflict (409); retrying in 5s...")
+                        await asyncio.sleep(5)
+                        continue
+                    data = await resp.json()
+                    if not data.get("ok"):
+                        await asyncio.sleep(3)
+                        continue
+
+                    for upd in data.get("result", []):
+                        offset = upd["update_id"] + 1
+                        msg = upd.get("message")
+                        if not msg:
+                            continue
+                        chat = msg.get("chat", {})
+                        if chat.get("type") != "private":
+                            continue
+                        chat_id = chat.get("id")
+                        if not chat_id:
+                            continue
+                        await http.post(
+                            f"{base_url}/sendMessage",
+                            json={
+                                "chat_id": chat_id,
+                                "text": notice_text,
+                                "parse_mode": "Markdown",
+                                "reply_markup": reply_markup,
+                            },
+                            timeout=10,
+                        )
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                logger.warning(f"Notice bot loop error: {e}")
+                await asyncio.sleep(5)
 
 
 # ─── Main Userbot ─────────────────────────────────────────────────────────────
@@ -952,10 +1054,51 @@ async def run_userbot(start_web: bool = True) -> None:
             )
 
         reply_to = None if event.is_private else event.id
-        await send_reply_with_sticker(client, chat_id, reply, reply_to_msg_id=reply_to)
+        cleaned_reply, is_urgent, is_rude = extract_flags(reply, user_content)
 
+        # Urgent notification to Saved Messages
+        if not is_saved and is_urgent:
+            entry = dm_tracker.setdefault(
+                chat_id,
+                {"warned": False, "ai_count": 0, "post_limit_count": 0, "rude_count": 0, "urgent_notified": False},
+            )
+            if not entry.get("urgent_notified"):
+                entry["urgent_notified"] = True
+                await notify_saved(
+                    f"🚨 **Urgent DM from {sender_name}** (`{chat_id}`):\n> {user_content[:400]}"
+                )
+
+        # Block after 3 rude messages
+        if not is_saved and is_rude and chat_id not in state["whitelisted_chats"]:
+            entry = dm_tracker.setdefault(
+                chat_id,
+                {"warned": False, "ai_count": 0, "post_limit_count": 0, "rude_count": 0, "urgent_notified": False},
+            )
+            entry["rude_count"] = entry.get("rude_count", 0) + 1
+            if entry["rude_count"] >= 3:
+                try:
+                    await client.send_message(
+                        chat_id,
+                        f"that's 3 rude messages. nobody talks like that around {owner_display_name}. blocked 🔪🚫",
+                    )
+                    await client(BlockRequest(id=chat_id))
+                    dm_tracker.pop(chat_id, None)
+                    await notify_saved(
+                        f"🚫 Auto-blocked **{sender_name}** (`{chat_id}`) after 3 rude messages."
+                    )
+                except Exception as e:
+                    logger.warning(f"Failed to block rude user {chat_id}: {e}")
+                return
+
+        await send_reply_with_sticker(client, chat_id, cleaned_reply, reply_to_msg_id=reply_to)
+
+    notice_task = asyncio.create_task(run_personal_notice_bot()) if TELEGRAM_BOT_TOKEN else None
     logger.info("Yuno Telethon Userbot is online! Send .help in Saved Messages.")
-    await client.run_until_disconnected()
+    try:
+        await client.run_until_disconnected()
+    finally:
+        if notice_task:
+            notice_task.cancel()
 
 
 if __name__ == "__main__":
