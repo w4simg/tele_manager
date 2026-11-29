@@ -5,6 +5,7 @@ downloads_tmp/
 history.json
 *.png
 *.jpg
+!assets/**
 tmp_*
 *.session
 *.session-journal
