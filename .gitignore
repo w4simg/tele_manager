@@ -6,3 +6,6 @@ history.json
 *.png
 *.jpg
 tmp_*
+*.session
+*.session-journal
+userbot_state.json

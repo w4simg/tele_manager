@@ -6,3 +6,5 @@ groq
 yt-dlp
 requests
 Pillow
+telethon
+aiohttp
