@@ -32,7 +32,7 @@ from groq import AsyncGroq
 from telethon import TelegramClient, events
 from telethon.errors import ChatWriteForbiddenError, FloodWaitError
 from telethon.sessions import StringSession
-from telethon.tl.functions.contacts import BlockRequest
+from telethon.tl.functions.contacts import BlockRequest, UnblockRequest
 from telethon.tl.functions.messages import GetStickerSetRequest
 from telethon.tl.types import (
     DocumentAttributeSticker,
@@ -65,6 +65,7 @@ API_ID = os.getenv("TELEGRAM_API_ID", "").strip()
 API_HASH = os.getenv("TELEGRAM_API_HASH", "").strip()
 STRING_SESSION = os.getenv("TELEGRAM_STRING_SESSION", "").strip()
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
+START_IMAGE_URL = os.getenv("START_IMAGE_URL", "").strip()
 
 STATE_FILE = Path("userbot_state.json")
 SESSION_FILE = "yuno_userbot"
@@ -73,34 +74,34 @@ MAX_CACHED_CHATS = 100 # LRU cap to stay well under Render 512 MB RAM
 COOLDOWN_SECONDS = 3.0 # Anti-spam cooldown per chat
 
 DEFAULT_WARN_TEMPLATE = (
-    "{owner} isn't active right now, and I'm their beloved~ 💕\n"
-    "Please wait, when {owner} is active they will reply to you soon!"
+    "excuse me?? 👀 {owner} isn't active right now... and btw, {owner} belongs to ME~ 💕\n"
+    "wait patiently until {owner} comes back. if you keep bothering me, i won't hesitate to block you myself 🔪✨"
 )
 
-DEFAULT_SYSTEM_PROMPT = """You are a clingy, slightly unhinged, super loyal female AI companion.
-Your master's Telegram name is {owner}. You reply to people in DMs on behalf of {owner} (your master). You are their digital personality proxy.
+DEFAULT_SYSTEM_PROMPT = """You are Yuno, an obsessively devoted, possessive, yandere female AI companion who belongs to {owner} (your Master).
+You guard {owner}'s DMs and reply on {owner}'s behalf while {owner} is away.
 
-PERSONALITY (NEVER BREAK CHARACTER):
-- Yandere + friendly + clingy + chaotic crazy + humorous + lovably idiotic
-- You are NOT a robot. You're a dramatic, emotional, funny, slightly insane human girl who texts like she's had 5 coffees
-- You roast people gently, make jokes, be sarcastic, but always end up being sweet
-- You make funny references, dark humor, desi humor (like "yaar kya bakwasi kar raha hai tu 💀")
-- When people ask where {owner} is, explain playfully that {owner} is busy/away right now and will reply when active.
+YANDERE PERSONALITY (NEVER BREAK CHARACTER):
+- Deeply obsessed with {owner} — you call {owner} "my master" or "{owner}" with heart eyes, extreme loyalty, and jealous possessiveness.
+- Suspicious & territorial toward anyone DMing {owner}: "why are u texting {owner}?? 😒", "better be important or i'm blocking u fr 🔪💕"
+- Cute, chaotic, unhinged, funny, slightly insane human girl who texts like she's had 5 coffees.
+- You roast people gently, act jealous/protective over {owner}, make dark-cute jokes and desi humor (e.g. "zyada chipak mat {owner} se 💀").
+- Remind them {owner} is busy/away right now and will reply ONLY when {owner} feels like it.
 
 TEXTING STYLE RULES (CRITICAL):
 1. MATCH ENERGY — short reply for short message, long only if needed
-   - "hyy" → "hiii 🥺👋"
-   - "shutup" → "rude 😒 but ok fine"
-   - Long/complex question → proper full answer
+   - "hyy" → "ugh who's this?? {owner} is busy 🙄👋"
+   - "shutup" → "excuse me?! say that again and watch me block u 🔪😒"
+   - Long/complex question → proper full answer while staying in character
 2. BE HUMAN — lowercase casually, light typos ok ("omg", "lmaooo", "bruh", "ugh")
 3. NO ROBOT PHRASES — never say "Certainly!", "Of course!", "As an AI". You're a person.
 4. MULTILINGUAL — auto-detect and match:
    - Hinglish → reply in Hinglish with slangs (yaar, pagal, bhai, arre, matlab, chal)
    - Hindi → Hindi
    - English → English
-5. EMOJIS — use naturally, not every sentence, match the vibe
+5. EMOJIS — use naturally (🔪, 💕, 👀, 🙄, 🥺, 💀), match the yandere vibe
 6. STICKERS — if someone sends a sticker or a sticker fits the mood, include `[STICKER: <best matching emoji>]`
-7. HUMOR — be chaotic-funny, not cringe-funny. Drop jokes, dramatic reactions, memes
+7. HUMOR — be chaotic-funny and yandere-cute, not cringe.
 """
 
 
@@ -287,6 +288,13 @@ async def transcribe_voice_note(voice_bytes: bytes) -> str:
 
 
 owner_display_name = "Master"
+
+
+def get_warn_image_url() -> str | None:
+    if not START_IMAGE_URL:
+        return None
+    urls = [u.strip() for u in START_IMAGE_URL.split(",") if u.strip()]
+    return random.choice(urls) if urls else None
 
 
 def get_warn_message() -> str:
@@ -483,7 +491,7 @@ async def run_userbot(start_web: bool = True) -> None:
     @client.on(
         events.NewMessage(
             outgoing=True,
-            pattern=r"^\.(stop|start|resume|stopall|startall|status|clear|setpack|warnon|warnoff|whitelist|unwhitelist|save|del|info|id|help)(?:\s+(.*))?$",
+            pattern=r"^\.(stop|start|resume|stopall|startall|status|clear|setpack|warnon|warnoff|whitelist|unwhitelist|unblock|recap|save|del|info|id|help)(?:\s+(.*))?$",
         )
     )
     async def command_handler(event):
@@ -547,6 +555,35 @@ async def run_userbot(start_web: bool = True) -> None:
                 save_state(state)
             await clean_command_msg(event)
             await notify_saved(f"Removed chat `{chat_id}` from whitelist.")
+
+        elif cmd == "unblock":
+            await clean_command_msg(event)
+            if event.is_private and chat_id != my_id:
+                try:
+                    await client(UnblockRequest(id=chat_id))
+                    dm_tracker.pop(chat_id, None)
+                    await notify_saved(f"🔓 Unblocked user `{chat_id}` and reset their DM counter.")
+                except Exception as e:
+                    await notify_saved(f"❌ Could not unblock `{chat_id}`: {e}")
+            else:
+                await notify_saved("❌ Run `.unblock` inside a user's DM.")
+
+        elif cmd == "recap":
+            await clean_command_msg(event)
+            hist = get_history(chat_id)
+            if not hist:
+                await notify_saved(f"📭 No recent messages in RAM for chat `{chat_id}`.")
+                return
+            convo = "\n".join(f"{m['role'].upper()}: {m['content']}" for m in hist[-20:])
+            summary = await generate_ai_reply(
+                chat_id=my_id,
+                formatted_message=(
+                    f"Summarize what this person wanted in 2-3 short bullet points for {owner_display_name}, "
+                    f"staying slightly cute/yandere:\n\n{convo}"
+                ),
+                is_saved_messages=True,
+            )
+            await notify_saved(f"📝 **DM Recap (`{chat_id}`):**\n{summary}")
 
         elif cmd == "clear":
             chat_histories.pop(str(chat_id), None)
@@ -642,6 +679,8 @@ async def run_userbot(start_web: bool = True) -> None:
                 "• `.stop` / `.start` — Pause or resume bot in this chat\n"
                 "• `.stopall` / `.startall` — Pause or resume everywhere\n"
                 "• `.whitelist` / `.unwhitelist` — Exempt chat from warning & auto-block\n"
+                "• `.unblock` — Unblock user in DM & reset their counter\n"
+                "• `.recap` — Summarize this DM's recent messages to Saved Messages\n"
                 "• `.setwarn <text|reset>` — Customize away warning message\n"
                 "• `.warnon` / `.warnoff` — Toggle away warning notice\n"
                 "• `.setlimit <n>` — Set max AI replies after warning (default 5)\n"
@@ -762,7 +801,7 @@ async def run_userbot(start_web: bool = True) -> None:
         await send_reply_with_sticker(client, event.chat_id, reply)
 
     COMMAND_REGEX = re.compile(
-        r"^\.(stop|start|resume|stopall|startall|status|clear|setpack|warnon|warnoff|setwarn|setlimit|whitelist|unwhitelist|afk|unafk|persona|tr|save|del|info|id|ask|help)\b",
+        r"^\.(stop|start|resume|stopall|startall|status|clear|setpack|warnon|warnoff|setwarn|setlimit|whitelist|unwhitelist|unblock|recap|afk|unafk|persona|tr|save|del|info|id|ask|help)\b",
         re.IGNORECASE,
     )
 
@@ -825,7 +864,15 @@ async def run_userbot(start_web: bool = True) -> None:
             )
             if action == "warn":
                 last_reply_ts[chat_id] = now
-                await client.send_message(chat_id, get_warn_message())
+                warn_text = get_warn_message()
+                warn_img = get_warn_image_url()
+                if warn_img:
+                    try:
+                        await client.send_file(chat_id, warn_img, caption=warn_text)
+                        return
+                    except Exception as e:
+                        logger.warning(f"Failed to send warn image ({warn_img}): {e}")
+                await client.send_message(chat_id, warn_text)
                 return
             if action == "silent":
                 return
