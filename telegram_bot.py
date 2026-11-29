@@ -6,7 +6,7 @@ import re
 import time
 import shutil
 import subprocess
-from collections import defaultdict, deque
+from collections import OrderedDict, defaultdict, deque
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 import threading
@@ -109,7 +109,8 @@ if "FORCE_SUB_CHANNEL" in _bot_settings:
 if "START_IMAGE_URL" in _bot_settings:
     START_IMAGE_URL = _bot_settings["START_IMAGE_URL"]
 
-user_history:        dict  = db.load_bot_histories()
+user_history:        OrderedDict = OrderedDict()
+MAX_CACHED_CHATS = 100
 user_last_active:    dict  = {}
 user_custom_sticker: dict  = {}
 waiting_for_sticker: set   = set()
@@ -154,14 +155,16 @@ def get_history(chat_id: int) -> list:
 def add_to_history(chat_id: int, role: str, text: str):
     if chat_id not in user_history:
         user_history[chat_id] = []
+    else:
+        user_history.move_to_end(chat_id)
     user_history[chat_id].append((role, text))
     if len(user_history[chat_id]) > MAX_HISTORY * 2:
         user_history[chat_id] = user_history[chat_id][-(MAX_HISTORY * 2):]
-    db.save_bot_chat_history(chat_id, user_history[chat_id])
+    while len(user_history) > MAX_CACHED_CHATS:
+        user_history.popitem(last=False)
 
 def clear_history(chat_id: int):
     user_history.pop(chat_id, None)
-    db.delete_bot_chat_history(chat_id)
 
 # ─── AI helpers ───────────────────────────────────────────────────────────────
 def _ask_gemini_sync(chat_id: int, user_input: str) -> str:

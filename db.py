@@ -1,5 +1,5 @@
 """
-Shared MongoDB persistence helper for both:
+Shared MongoDB persistence helper (config-only, zero message-log bloat) for:
 - ai_group_manager_bot.py (Telethon userbot)
 - telegram_bot.py (Gasai Yuno Bot API bot)
 
@@ -32,10 +32,14 @@ def get_db():
     if not MONGO_URI:
         return None
     try:
-        _client = MongoClient(MONGO_URI, serverSelectionTimeoutMS=5000)
+        _client = MongoClient(
+            MONGO_URI,
+            maxPoolSize=5,
+            serverSelectionTimeoutMS=5000,
+        )
         _client.admin.command("ping")
         _db = _client[MONGO_DB_NAME]
-        logger.info(f"Connected to MongoDB database '{MONGO_DB_NAME}'")
+        logger.info(f"Connected to MongoDB database '{MONGO_DB_NAME}' (config-only)")
         return _db
     except Exception as e:
         logger.warning(f"MongoDB connection failed (falling back to local storage): {e}")
@@ -44,7 +48,7 @@ def get_db():
         return None
 
 
-# ─── Userbot State & History ──────────────────────────────────────────────────
+# ─── Userbot Config (no chat messages stored in MongoDB) ──────────────────────
 def load_userbot_config(default: dict[str, Any]) -> dict[str, Any]:
     db = get_db()
     if db is None:
@@ -71,8 +75,13 @@ def save_userbot_config(config: dict[str, Any]) -> None:
         payload = {
             "global_paused": bool(config.get("global_paused", False)),
             "paused_chats": list(config.get("paused_chats", [])),
+            "whitelisted_chats": list(config.get("whitelisted_chats", [])),
             "sticker_pack": config.get("sticker_pack"),
             "custom_persona": config.get("custom_persona"),
+            "warn_enabled": bool(config.get("warn_enabled", True)),
+            "warn_message": config.get("warn_message"),
+            "max_ai_replies": int(config.get("max_ai_replies", 5)),
+            "afk_reason": config.get("afk_reason"),
         }
         db["userbot_state"].update_one(
             {"_id": "config"},
@@ -83,45 +92,7 @@ def save_userbot_config(config: dict[str, Any]) -> None:
         logger.warning(f"MongoDB save_userbot_config error: {e}")
 
 
-def load_userbot_histories() -> dict[str, list[dict]]:
-    db = get_db()
-    if db is None:
-        return {}
-    try:
-        histories: dict[str, list[dict]] = {}
-        for doc in db["userbot_histories"].find({}):
-            histories[str(doc["_id"])] = doc.get("messages", [])
-        return histories
-    except Exception as e:
-        logger.warning(f"MongoDB load_userbot_histories error: {e}")
-        return {}
-
-
-def save_userbot_chat_history(chat_id: int | str, messages: list[dict]) -> None:
-    db = get_db()
-    if db is None:
-        return
-    try:
-        db["userbot_histories"].update_one(
-            {"_id": str(chat_id)},
-            {"$set": {"messages": messages}},
-            upsert=True,
-        )
-    except Exception as e:
-        logger.warning(f"MongoDB save_userbot_chat_history error: {e}")
-
-
-def delete_userbot_chat_history(chat_id: int | str) -> None:
-    db = get_db()
-    if db is None:
-        return
-    try:
-        db["userbot_histories"].delete_one({"_id": str(chat_id)})
-    except Exception as e:
-        logger.warning(f"MongoDB delete_userbot_chat_history error: {e}")
-
-
-# ─── Bot API (telegram_bot.py) Config & History ───────────────────────────────
+# ─── Bot API (telegram_bot.py) Config ─────────────────────────────────────────
 def load_bot_settings() -> dict[str, Any]:
     db = get_db()
     if db is None:
@@ -146,46 +117,3 @@ def save_bot_setting(key: str, value: Any) -> None:
         )
     except Exception as e:
         logger.warning(f"MongoDB save_bot_setting error: {e}")
-
-
-def load_bot_histories() -> dict[int, list[tuple[str, str]]]:
-    db = get_db()
-    if db is None:
-        return {}
-    try:
-        histories: dict[int, list[tuple[str, str]]] = {}
-        for doc in db["bot_histories"].find({}):
-            try:
-                cid = int(doc["_id"])
-                histories[cid] = [(m[0], m[1]) for m in doc.get("messages", []) if len(m) == 2]
-            except Exception:
-                continue
-        return histories
-    except Exception as e:
-        logger.warning(f"MongoDB load_bot_histories error: {e}")
-        return {}
-
-
-def save_bot_chat_history(chat_id: int, messages: list[tuple[str, str]]) -> None:
-    db = get_db()
-    if db is None:
-        return
-    try:
-        db["bot_histories"].update_one(
-            {"_id": str(chat_id)},
-            {"$set": {"messages": [list(m) for m in messages]}},
-            upsert=True,
-        )
-    except Exception as e:
-        logger.warning(f"MongoDB save_bot_chat_history error: {e}")
-
-
-def delete_bot_chat_history(chat_id: int) -> None:
-    db = get_db()
-    if db is None:
-        return
-    try:
-        db["bot_histories"].delete_one({"_id": str(chat_id)})
-    except Exception as e:
-        logger.warning(f"MongoDB delete_bot_chat_history error: {e}")
-
