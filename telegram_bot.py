@@ -211,11 +211,12 @@ async def get_ai_reply(chat_id: int, user_input: str) -> str:
         return reply
     except Exception as e:
         err = str(e)
-        if ('429' in err or '503' in err) and groq_client:
-            print(f"[Gemini RL] Groq fallback for {chat_id}")
+        print(f"[AI error] {err}")
+        if groq_client:
+            print(f"[Gemini fallback -> Groq] for {chat_id}")
             try:
-                add_to_history(chat_id, "user", user_input)
                 reply = await loop.run_in_executor(None, _ask_groq_sync, chat_id, user_input)
+                add_to_history(chat_id, "user", user_input)
                 add_to_history(chat_id, "model", reply)
                 return reply
             except Exception as ge:
@@ -224,7 +225,6 @@ async def get_ai_reply(chat_id: int, user_input: str) -> str:
         elif '429' in err or '503' in err:
             return "omg too fast babu! 60 secs please \u2764\ufe0f"
         else:
-            print(f"[AI error] {e}")
             return "ugh something broke lol. what were you saying? \U0001f914"
 
 def _ask_gemini_vision_sync(chat_id: int, caption: str, image_bytes_list: list[bytes]) -> str:
