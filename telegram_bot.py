@@ -23,6 +23,8 @@ from telegram.ext import (
 )
 from telegram.constants import ParseMode
 
+import db
+
 # ─── Config ───────────────────────────────────────────────────────────────────
 load_dotenv()
 
@@ -101,7 +103,13 @@ CHECKIN_MESSAGES = [
 ]
 
 # ─── State ────────────────────────────────────────────────────────────────────
-user_history:        dict  = {}
+_bot_settings = db.load_bot_settings()
+if "FORCE_SUB_CHANNEL" in _bot_settings:
+    FORCE_SUB_CHANNEL = _bot_settings["FORCE_SUB_CHANNEL"]
+if "START_IMAGE_URL" in _bot_settings:
+    START_IMAGE_URL = _bot_settings["START_IMAGE_URL"]
+
+user_history:        dict  = db.load_bot_histories()
 user_last_active:    dict  = {}
 user_custom_sticker: dict  = {}
 waiting_for_sticker: set   = set()
@@ -149,9 +157,11 @@ def add_to_history(chat_id: int, role: str, text: str):
     user_history[chat_id].append((role, text))
     if len(user_history[chat_id]) > MAX_HISTORY * 2:
         user_history[chat_id] = user_history[chat_id][-(MAX_HISTORY * 2):]
+    db.save_bot_chat_history(chat_id, user_history[chat_id])
 
 def clear_history(chat_id: int):
     user_history.pop(chat_id, None)
+    db.delete_bot_chat_history(chat_id)
 
 # ─── AI helpers ───────────────────────────────────────────────────────────────
 def _ask_gemini_sync(chat_id: int, user_input: str) -> str:
@@ -780,6 +790,7 @@ async def cmd_setchannel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         return
     if context.args:
         FORCE_SUB_CHANNEL = context.args[0]
+        db.save_bot_setting("FORCE_SUB_CHANNEL", FORCE_SUB_CHANNEL)
         await msg.reply_text(f"\u2705 Force subscription channel set to `{FORCE_SUB_CHANNEL}`", parse_mode=ParseMode.MARKDOWN)
     else:
         await msg.reply_text("Usage:\n`/setchannel @MyChannel`", parse_mode=ParseMode.MARKDOWN)
@@ -791,6 +802,7 @@ async def cmd_clearchannel(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         await msg.reply_text("bruh u not admin \U0001f62d")
         return
     FORCE_SUB_CHANNEL = ""
+    db.save_bot_setting("FORCE_SUB_CHANNEL", "")
     await msg.reply_text("\u2705 Force subscription disabled!")
 
 async def cmd_setstartimg(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -801,10 +813,12 @@ async def cmd_setstartimg(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         return
     if context.args:
         START_IMAGE_URL = context.args[0]
+        db.save_bot_setting("START_IMAGE_URL", START_IMAGE_URL)
         await msg.reply_text("\u2705 Starting image updated!")
     elif msg.reply_to_message and msg.reply_to_message.photo:
         photo_file_id = msg.reply_to_message.photo[-1].file_id
         START_IMAGE_URL = photo_file_id
+        db.save_bot_setting("START_IMAGE_URL", START_IMAGE_URL)
         await msg.reply_text("\u2705 Starting image updated to replied photo!")
     else:
         await msg.reply_text("Usage:\n`/setstartimg <url>` or reply to a photo with `/setstartimg`", parse_mode=ParseMode.MARKDOWN)

@@ -94,6 +94,8 @@ TEXTING STYLE RULES (CRITICAL):
 7. HUMOR — be chaotic-funny, not cringe-funny. Drop jokes, dramatic reactions, memes
 """
 
+import db
+
 # ─── Persistent State ─────────────────────────────────────────────────────────
 def load_state() -> dict:
     default = {
@@ -103,6 +105,11 @@ def load_state() -> dict:
         "custom_persona": None,
         "histories": {},
     }
+    if db.get_db() is not None:
+        cfg = db.load_userbot_config(default)
+        cfg["histories"] = db.load_userbot_histories()
+        return cfg
+
     if STATE_FILE.exists():
         try:
             data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
@@ -115,6 +122,9 @@ def load_state() -> dict:
 
 
 def save_state(state: dict) -> None:
+    if db.get_db() is not None:
+        db.save_userbot_config(state)
+        return
     try:
         STATE_FILE.write_text(
             json.dumps(state, ensure_ascii=False, indent=2),
@@ -140,7 +150,10 @@ def add_history(chat_id: int, role: str, content: str) -> None:
     hist.append({"role": role, "content": content})
     if len(hist) > MAX_HISTORY:
         del hist[: len(hist) - MAX_HISTORY]
-    save_state(state)
+    if db.get_db() is not None:
+        db.save_userbot_chat_history(chat_id, hist)
+    else:
+        save_state(state)
 
 
 def search_web_sync(query: str) -> str:
@@ -475,6 +488,7 @@ async def run_userbot(start_web: bool = True) -> None:
 
         elif cmd == "clear":
             state["histories"].pop(str(chat_id), None)
+            db.delete_userbot_chat_history(chat_id)
             save_state(state)
             await clean_command_msg(event)
             await notify_saved(f"🧹 Cleared AI memory for chat `{chat_id}`.")
