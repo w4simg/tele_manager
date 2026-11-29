@@ -47,13 +47,14 @@ def get_db():
         return None
 
 
-# ─── Userbot Config (no chat messages stored in MongoDB) ──────────────────────
-def load_userbot_config(default: dict[str, Any]) -> dict[str, Any]:
+# ─── Userbot Config (per-account, no chat messages stored in MongoDB) ──────────
+def load_userbot_config(default: dict[str, Any], account_id: str = "config") -> dict[str, Any]:
     db = get_db()
     if db is None:
         return dict(default)
+    doc_id = account_id if account_id == "config" else f"config_{account_id}"
     try:
-        doc = db["userbot_state"].find_one({"_id": "config"})
+        doc = db["userbot_state"].find_one({"_id": doc_id})
         if not doc:
             return dict(default)
         merged = dict(default)
@@ -66,10 +67,11 @@ def load_userbot_config(default: dict[str, Any]) -> dict[str, Any]:
         return dict(default)
 
 
-def save_userbot_config(config: dict[str, Any]) -> None:
+def save_userbot_config(config: dict[str, Any], account_id: str = "config") -> None:
     db = get_db()
     if db is None:
         return
+    doc_id = account_id if account_id == "config" else f"config_{account_id}"
     try:
         payload = {
             "global_paused": bool(config.get("global_paused", False)),
@@ -83,7 +85,7 @@ def save_userbot_config(config: dict[str, Any]) -> None:
             "afk_reason": config.get("afk_reason"),
         }
         db["userbot_state"].update_one(
-            {"_id": "config"},
+            {"_id": doc_id},
             {"$set": payload},
             upsert=True,
         )

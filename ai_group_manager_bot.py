@@ -1,17 +1,17 @@
 #!/usr/bin/env python
 """
-Advanced Telethon Personal-Account AI Userbot (Yuno)
-- Connects directly to your personal Telegram account via Telethon.
-- DM-only (groups and channels are ignored).
-- Uses your Telegram account's display name dynamically as her Master.
-- Config-only MongoDB persistence (no chat messages stored in DB; RAM LRU cache only).
-- DM Flow:
-  1. 1st message: sends customizable warning notice (.setwarn).
-  2. Next N messages (default 5, .setlimit): AI chats in character about why your Master is away.
-  3. After N messages: AI goes silent.
-  4. If user keeps messaging after silence: auto-blocks user & notifies Saved Messages.
+Multi-Account Telethon Personal-Account AI Userbot (Yuno)
+- Runs 1 or multiple Telegram accounts concurrently in ONE container/service.
+- Configure via TELEGRAM_STRING_SESSION and/or comma-separated TELEGRAM_STRING_SESSIONS.
+- DM-only (groups & channels ignored). Uses each account's Telegram first_name as Master.
+- Config-only MongoDB persistence per account (config_<user_id>; zero chat messages stored in DB).
+- DM Flow per account:
+  1. 1st message: sends customizable yandere warning + START_IMAGE_URL (.setwarn).
+  2. Next N messages (default 5, .setlimit): AI chats in character; alerts Saved Messages if [URGENT].
+  3. After 3 rude messages: auto-blocks user & alerts Saved Messages.
+  4. After N normal replies: AI goes silent, then auto-blocks if user keeps spamming.
   5. When owner manually replies in DM: resets user's counter automatically.
-- Supports .stop/.start per DM, .whitelist, .afk, voice note transcription, .tr, .info, .save, .del.
+- Also runs a lightweight Bot API /start personal-use notice (with @ADMIN_USERNAME button) if TELEGRAM_BOT_TOKEN is set.
 """
 
 import asyncio
@@ -65,15 +65,15 @@ load_dotenv()
 API_ID = os.getenv("TELEGRAM_API_ID", "").strip()
 API_HASH = os.getenv("TELEGRAM_API_HASH", "").strip()
 STRING_SESSION = os.getenv("TELEGRAM_STRING_SESSION", "").strip()
+STRING_SESSIONS = os.getenv("TELEGRAM_STRING_SESSIONS", "").strip()
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
 START_IMAGE_URL = os.getenv("START_IMAGE_URL", "").strip()
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 ADMIN_USERNAME = os.getenv("ADMIN_USERNAME", "w4simg").strip().lstrip("@")
 
-STATE_FILE = Path("userbot_state.json")
 SESSION_FILE = "yuno_userbot"
 MAX_HISTORY = 24       # 12 turns per chat in RAM
-MAX_CACHED_CHATS = 100 # LRU cap to stay well under Render 512 MB RAM
+MAX_CACHED_CHATS = 60  # LRU cap per account to stay well under Render 512 MB RAM
 COOLDOWN_SECONDS = 3.0 # Anti-spam cooldown per chat
 
 DEFAULT_WARN_TEMPLATE = (
@@ -107,80 +107,140 @@ TEXTING STYLE RULES (CRITICAL):
 7. HUMOR — be chaotic-funny and yandere-cute, not cringe.
 """
 
-
-# ─── Persistent Config (MongoDB / JSON fallback; NO messages stored in DB) ────
-def load_state() -> dict:
-    default = {
-        "global_paused": False,
-        "paused_chats": [],
-        "whitelisted_chats": [],
-        "sticker_pack": None,
-        "custom_persona": None,
-        "warn_enabled": True,
-        "warn_message": None,
-        "max_ai_replies": 5,
-        "afk_reason": None,
-    }
-    if db.get_db() is not None:
-        return db.load_userbot_config(default)
-
-    if STATE_FILE.exists():
-        try:
-            data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
-            for k, v in default.items():
-                data.setdefault(k, v)
-            return data
-        except Exception as e:
-            logger.warning(f"Could not read {STATE_FILE}: {e}")
-    return default
-
-
-def save_state(cfg: dict) -> None:
-    if db.get_db() is not None:
-        db.save_userbot_config(cfg)
-        return
-    try:
-        STATE_FILE.write_text(
-            json.dumps(cfg, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
-    except Exception as e:
-        logger.warning(f"Could not save {STATE_FILE}: {e}")
-
-
-state = load_state()
-chat_histories: OrderedDict[str, list[dict]] = OrderedDict()
-dm_tracker: dict[int, dict] = {}
-last_reply_ts: dict[int, float] = {}
-sticker_cache: dict[str, list] = {}
+URGENT_REGEX = re.compile(r"\b(urgent|emergency|asap|hospital|accident|help me|please call|too urgent)\b", re.IGNORECASE)
+RUDE_REGEX = re.compile(
+    r"\b(fuck|fucking|bitch|asshole|bastard|chutiya|madarchod|bhenchod|bhosdike|gaand|randi|harami|stfu|shut up|idiot|stupid|loser)\b",
+    re.IGNORECASE,
+)
 
 groq_client = AsyncGroq(api_key=GROQ_API_KEY) if GROQ_API_KEY else None
 
 
-# ─── RAM LRU History Helpers ──────────────────────────────────────────────────
-def get_history(chat_id: int) -> list[dict]:
-    key = str(chat_id)
-    if key in chat_histories:
-        chat_histories.move_to_end(key)
-        return chat_histories[key]
-    return []
+# ─── Per-Account Isolated Context ─────────────────────────────────────────────
+class AccountContext:
+    def __init__(self, account_id: str, owner_name: str = "Master"):
+        self.account_id = account_id
+        self.owner_display_name = owner_name
+        self.state_file = Path(f"userbot_state_{account_id}.json")
+        self.state = self.load_state()
+        self.chat_histories: OrderedDict[str, list[dict]] = OrderedDict()
+        self.dm_tracker: dict[int, dict] = {}
+        self.last_reply_ts: dict[int, float] = {}
+        self.sticker_cache: dict[str, list] = {}
+
+    def load_state(self) -> dict:
+        default = {
+            "global_paused": False,
+            "paused_chats": [],
+            "whitelisted_chats": [],
+            "sticker_pack": None,
+            "custom_persona": None,
+            "warn_enabled": True,
+            "warn_message": None,
+            "max_ai_replies": 5,
+            "afk_reason": None,
+        }
+        if db.get_db() is not None:
+            return db.load_userbot_config(default, account_id=self.account_id)
+
+        if self.state_file.exists():
+            try:
+                data = json.loads(self.state_file.read_text(encoding="utf-8"))
+                for k, v in default.items():
+                    data.setdefault(k, v)
+                return data
+            except Exception as e:
+                logger.warning(f"Could not read {self.state_file}: {e}")
+        return default
+
+    def save_state(self) -> None:
+        if db.get_db() is not None:
+            db.save_userbot_config(self.state, account_id=self.account_id)
+            return
+        try:
+            self.state_file.write_text(
+                json.dumps(self.state, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+        except Exception as e:
+            logger.warning(f"Could not save {self.state_file}: {e}")
+
+    def get_history(self, chat_id: int) -> list[dict]:
+        key = str(chat_id)
+        if key in self.chat_histories:
+            self.chat_histories.move_to_end(key)
+            return self.chat_histories[key]
+        return []
+
+    def add_history(self, chat_id: int, role: str, content: str) -> None:
+        key = str(chat_id)
+        if key not in self.chat_histories:
+            self.chat_histories[key] = []
+        else:
+            self.chat_histories.move_to_end(key)
+        hist = self.chat_histories[key]
+        hist.append({"role": role, "content": content})
+        if len(hist) > MAX_HISTORY:
+            del hist[: len(hist) - MAX_HISTORY]
+        while len(self.chat_histories) > MAX_CACHED_CHATS:
+            self.chat_histories.popitem(last=False)
+
+    def get_warn_message(self) -> str:
+        custom = self.state.get("warn_message")
+        if custom:
+            return custom.replace("{owner}", self.owner_display_name)
+        return DEFAULT_WARN_TEMPLATE.format(owner=self.owner_display_name)
+
+    def build_system_prompt(self, is_saved_messages: bool = False, extra_note: str = "") -> str:
+        prompt = self.state.get("custom_persona") or DEFAULT_SYSTEM_PROMPT.format(
+            owner=self.owner_display_name
+        )
+        if self.state.get("afk_reason"):
+            prompt += f"\nNOTE: {self.owner_display_name} is currently AFK. Reason: {self.state['afk_reason']}."
+        if is_saved_messages:
+            prompt += (
+                f"\nNOTE: You are currently chatting directly with your master ({self.owner_display_name}) in Saved Messages. "
+                "Be extra affectionate, loyal, helpful, and fun."
+            )
+        else:
+            prompt += (
+                "\nSIGNAL TAGS (append at the very end ONLY when applicable, never explain them):\n"
+                "- If the user's message is genuinely URGENT or an emergency, append `[URGENT]`.\n"
+                "- If the user is being rude, abusive, or insulting, append `[RUDE]`."
+            )
+        if extra_note:
+            prompt += f"\n{extra_note}"
+        if self.sticker_cache:
+            emojis = ", ".join(list(self.sticker_cache.keys())[:25])
+            prompt += (
+                "\nIMPORTANT: You have a custom sticker pack available! "
+                "Include `[STICKER: <emoji>]` in your reply when a sticker fits. "
+                f"Available emojis: {emojis}"
+            )
+        return prompt
 
 
-def add_history(chat_id: int, role: str, content: str) -> None:
-    key = str(chat_id)
-    if key not in chat_histories:
-        chat_histories[key] = []
-    else:
-        chat_histories.move_to_end(key)
-    hist = chat_histories[key]
-    hist.append({"role": role, "content": content})
-    if len(hist) > MAX_HISTORY:
-        del hist[: len(hist) - MAX_HISTORY]
-    while len(chat_histories) > MAX_CACHED_CHATS:
-        chat_histories.popitem(last=False)
+# ─── Shared Helpers ───────────────────────────────────────────────────────────
+def get_configured_sessions() -> list[str]:
+    """Collects unique StringSessions from TELEGRAM_STRING_SESSION and TELEGRAM_STRING_SESSIONS."""
+    sessions: list[str] = []
+    for raw in (STRING_SESSION, STRING_SESSIONS):
+        if not raw:
+            continue
+        for part in raw.split(","):
+            s = part.strip()
+            if s and s not in sessions:
+                sessions.append(s)
+    return sessions
 
 
-# ─── DM Warn → N Replies → Silence → Auto-Block State Machine ─────────────────
+def get_warn_image_url() -> str | None:
+    if not START_IMAGE_URL:
+        return None
+    urls = [u.strip() for u in START_IMAGE_URL.split(",") if u.strip()]
+    return random.choice(urls) if urls else None
+
+
 def evaluate_dm_action(
     chat_id: int,
     tracker: dict[int, dict],
@@ -188,9 +248,7 @@ def evaluate_dm_action(
     warn_enabled: bool,
     is_whitelisted: bool,
 ) -> str:
-    """
-    Returns one of: 'warn', 'ai', 'silent', 'block'.
-    """
+    """Returns one of: 'warn', 'ai', 'silent', 'block'."""
     if is_whitelisted:
         return "ai"
 
@@ -213,7 +271,14 @@ def evaluate_dm_action(
     return "block"
 
 
-# ─── Media / Search / Sticker Helpers ─────────────────────────────────────────
+def extract_flags(reply_text: str, user_text: str = "") -> tuple[str, bool, bool]:
+    """Extracts and strips [URGENT] and [RUDE] tags from AI reply, with keyword fallback."""
+    is_urgent = "[URGENT]" in reply_text.upper() or bool(URGENT_REGEX.search(user_text))
+    is_rude = "[RUDE]" in reply_text.upper() or bool(RUDE_REGEX.search(user_text))
+    cleaned = re.sub(r"\[(?:URGENT|RUDE)\]", "", reply_text, flags=re.IGNORECASE).strip()
+    return cleaned, is_urgent, is_rude
+
+
 def search_web_sync(query: str) -> str:
     if not HAS_DDGS:
         return ""
@@ -241,7 +306,9 @@ def extract_stickerset(msg):
     return None
 
 
-async def load_sticker_pack_into_cache(client: TelegramClient, stickerset_or_name) -> tuple[str | None, int]:
+async def load_sticker_pack_into_cache(
+    client: TelegramClient, ctx: AccountContext, stickerset_or_name
+) -> tuple[str | None, int]:
     if not stickerset_or_name:
         return None, 0
     try:
@@ -262,13 +329,13 @@ async def load_sticker_pack_into_cache(client: TelegramClient, stickerset_or_nam
         short_name = getattr(res.set, "short_name", None) or (
             stickerset_or_name if isinstance(stickerset_or_name, str) else None
         )
-        sticker_cache.clear()
-        sticker_cache.update(new_map)
+        ctx.sticker_cache.clear()
+        ctx.sticker_cache.update(new_map)
         if short_name:
-            state["sticker_pack"] = short_name
-            save_state(state)
-        logger.info(f"Loaded sticker pack '{short_name}' ({len(sticker_cache)} emojis)")
-        return short_name, len(sticker_cache)
+            ctx.state["sticker_pack"] = short_name
+            ctx.save_state()
+        logger.info(f"[{ctx.owner_display_name}] Loaded sticker pack '{short_name}' ({len(ctx.sticker_cache)} emojis)")
+        return short_name, len(ctx.sticker_cache)
     except Exception as e:
         logger.error(f"Failed to load sticker set '{stickerset_or_name}': {e}")
         return None, 0
@@ -290,74 +357,16 @@ async def transcribe_voice_note(voice_bytes: bytes) -> str:
         return ""
 
 
-owner_display_name = "Master"
-
-
-def get_warn_image_url() -> str | None:
-    if not START_IMAGE_URL:
-        return None
-    urls = [u.strip() for u in START_IMAGE_URL.split(",") if u.strip()]
-    return random.choice(urls) if urls else None
-
-
-def get_warn_message() -> str:
-    custom = state.get("warn_message")
-    if custom:
-        return custom.replace("{owner}", owner_display_name)
-    return DEFAULT_WARN_TEMPLATE.format(owner=owner_display_name)
-
-
-URGENT_REGEX = re.compile(r"\b(urgent|emergency|asap|hospital|accident|help me|please call|too urgent)\b", re.IGNORECASE)
-RUDE_REGEX = re.compile(
-    r"\b(fuck|fucking|bitch|asshole|bastard|chutiya|madarchod|bhenchod|bhosdike|gaand|randi|harami|stfu|shut up|idiot|stupid|loser)\b",
-    re.IGNORECASE,
-)
-
-
-def extract_flags(reply_text: str, user_text: str = "") -> tuple[str, bool, bool]:
-    """Extracts and strips [URGENT] and [RUDE] tags from AI reply, with keyword fallback."""
-    is_urgent = "[URGENT]" in reply_text.upper() or bool(URGENT_REGEX.search(user_text))
-    is_rude = "[RUDE]" in reply_text.upper() or bool(RUDE_REGEX.search(user_text))
-    cleaned = re.sub(r"\[(?:URGENT|RUDE)\]", "", reply_text, flags=re.IGNORECASE).strip()
-    return cleaned, is_urgent, is_rude
-
-
-def build_system_prompt(is_saved_messages: bool = False, extra_note: str = "") -> str:
-    prompt = state.get("custom_persona") or DEFAULT_SYSTEM_PROMPT.format(owner=owner_display_name)
-    if state.get("afk_reason"):
-        prompt += f"\nNOTE: {owner_display_name} is currently AFK. Reason: {state['afk_reason']}."
-    if is_saved_messages:
-        prompt += (
-            f"\nNOTE: You are currently chatting directly with your master ({owner_display_name}) in Saved Messages. "
-            "Be extra affectionate, loyal, helpful, and fun."
-        )
-    else:
-        prompt += (
-            "\nSIGNAL TAGS (append at the very end ONLY when applicable, never explain them):\n"
-            "- If the user's message is genuinely URGENT or an emergency, append `[URGENT]`.\n"
-            "- If the user is being rude, abusive, or insulting, append `[RUDE]`."
-        )
-    if extra_note:
-        prompt += f"\n{extra_note}"
-    if sticker_cache:
-        emojis = ", ".join(list(sticker_cache.keys())[:25])
-        prompt += (
-            "\nIMPORTANT: You have a custom sticker pack available! "
-            "Include `[STICKER: <emoji>]` in your reply when a sticker fits. "
-            f"Available emojis: {emojis}"
-        )
-    return prompt
-
-
 async def generate_ai_reply(
+    ctx: AccountContext,
     chat_id: int,
     formatted_message: str,
     is_saved_messages: bool = False,
     use_web_search: bool = False,
     extra_note: str = "",
 ) -> str:
-    system_prompt = build_system_prompt(is_saved_messages=is_saved_messages, extra_note=extra_note)
-    history = get_history(chat_id)
+    system_prompt = ctx.build_system_prompt(is_saved_messages=is_saved_messages, extra_note=extra_note)
+    history = ctx.get_history(chat_id)
 
     web_context = ""
     if use_web_search:
@@ -366,7 +375,6 @@ async def generate_ai_reply(
         if search_res:
             web_context = f"\n\n[Live Web Search Results]:\n{search_res}"
 
-    # Groq (multi-model fallback list)
     if groq_client:
         messages_payload = [{"role": "system", "content": system_prompt}]
         for msg in history:
@@ -383,8 +391,8 @@ async def generate_ai_reply(
                 )
                 reply = completion.choices[0].message.content or ""
                 if reply:
-                    add_history(chat_id, "user", formatted_message)
-                    add_history(chat_id, "assistant", reply)
+                    ctx.add_history(chat_id, "user", formatted_message)
+                    ctx.add_history(chat_id, "assistant", reply)
                     return reply
             except Exception as e:
                 logger.warning(f"Groq model {groq_model} failed: {e}")
@@ -395,6 +403,7 @@ async def generate_ai_reply(
 
 async def send_reply_with_sticker(
     client: TelegramClient,
+    ctx: AccountContext,
     chat_id: int,
     reply_text: str,
     reply_to_msg_id: int | None = None,
@@ -420,14 +429,14 @@ async def send_reply_with_sticker(
             logger.warning(f"Cannot write in chat {chat_id}")
             return
 
-    if sticker_emoji and sticker_cache:
+    if sticker_emoji and ctx.sticker_cache:
         matched_doc = None
-        if sticker_emoji in sticker_cache:
-            matched_doc = random.choice(sticker_cache[sticker_emoji])
-        elif sticker_emoji[0] in sticker_cache:
-            matched_doc = random.choice(sticker_cache[sticker_emoji[0]])
+        if sticker_emoji in ctx.sticker_cache:
+            matched_doc = random.choice(ctx.sticker_cache[sticker_emoji])
+        elif sticker_emoji[0] in ctx.sticker_cache:
+            matched_doc = random.choice(ctx.sticker_cache[sticker_emoji[0]])
         else:
-            all_docs = [d for docs in sticker_cache.values() for d in docs]
+            all_docs = [d for docs in ctx.sticker_cache.values() for d in docs]
             if all_docs:
                 matched_doc = random.choice(all_docs)
 
@@ -440,7 +449,7 @@ async def send_reply_with_sticker(
 
 # ─── Health-Check Web Server (for Render / 24/7 hosting) ──────────────────────
 async def health_check(request):
-    return web.Response(text="Yuno Userbot is alive and running 24/7~ created by Wasim 🔥")
+    return web.Response(text="Yuno Userbot is alive and running 24/7~")
 
 
 async def start_webserver() -> None:
@@ -457,24 +466,8 @@ async def start_webserver() -> None:
         logger.warning(f"Could not start health-check server on port {port}: {e}")
 
 
-# ─── Interactive Login Helper ─────────────────────────────────────────────────
-async def generate_string_session() -> None:
-    if not API_ID or not API_ID.isdigit() or not API_HASH:
-        print("Error: Set a valid numeric TELEGRAM_API_ID and TELEGRAM_API_HASH in .env first.")
-        sys.exit(1)
-    async with TelegramClient(StringSession(), int(API_ID), API_HASH) as client:
-        session_str = client.session.save()
-        print("\n✅ Login successful! Copy this into your .env as TELEGRAM_STRING_SESSION:\n")
-        print(f"TELEGRAM_STRING_SESSION={session_str}\n")
-
-
 # ─── Lightweight Bot API Personal-Use Notice (/start -> Contact Admin) ───────
 async def run_personal_notice_bot() -> None:
-    """
-    Runs a tiny aiohttp Bot API poller if TELEGRAM_BOT_TOKEN is set.
-    Replies to /start (or any DM to the bot) with a personal-use-only notice
-    and an inline button redirecting to @ADMIN_USERNAME.
-    """
     if not TELEGRAM_BOT_TOKEN:
         return
 
@@ -482,7 +475,7 @@ async def run_personal_notice_bot() -> None:
     notice_text = (
         "✨ *This bot is for private, personal use only.*\n\n"
         "It is a dedicated AI assistant configured exclusively for its owner.\n"
-        f"If you'd like access or want your own setup, please contact the admin below 👇"
+        "If you'd like access or want your own setup, please contact the admin below 👇"
     )
     reply_markup = {
         "inline_keyboard": [
@@ -493,7 +486,6 @@ async def run_personal_notice_bot() -> None:
     offset = 0
     logger.info(f"Personal-use Bot API notice responder started (admin=@{ADMIN_USERNAME})")
     async with aiohttp.ClientSession() as http:
-        # Flush old pending updates on startup
         try:
             async with http.get(f"{base_url}/getUpdates", params={"offset": -1, "timeout": 0}, timeout=10) as resp:
                 data = await resp.json()
@@ -546,19 +538,9 @@ async def run_personal_notice_bot() -> None:
                 await asyncio.sleep(5)
 
 
-# ─── Main Userbot ─────────────────────────────────────────────────────────────
-async def run_userbot(start_web: bool = True) -> None:
-    if not API_ID or not API_ID.isdigit() or not API_HASH:
-        logger.error("Missing or invalid TELEGRAM_API_ID / TELEGRAM_API_HASH in .env")
-        return
-    if not GROQ_API_KEY:
-        logger.error("Missing GROQ_API_KEY in .env.")
-        return
-
-    if start_web:
-        await start_webserver()
-
-    session = StringSession(STRING_SESSION) if STRING_SESSION else SESSION_FILE
+# ─── Single Account Runner ────────────────────────────────────────────────────
+async def run_single_account(session_str: str | None) -> None:
+    session = StringSession(session_str) if session_str else SESSION_FILE
     client = TelegramClient(session, int(API_ID), API_HASH)
     await client.connect()
     if not await client.is_user_authorized():
@@ -566,21 +548,21 @@ async def run_userbot(start_web: bool = True) -> None:
         await client.disconnect()
         return
 
-    global owner_display_name
     me = await client.get_me()
     my_id = me.id
     my_username = me.username or ""
-    owner_display_name = me.first_name or "Master"
-    logger.info(f"Logged in as {owner_display_name} (@{my_username or 'no_username'}, id={my_id})")
+    owner_name = me.first_name or "Master"
+    ctx = AccountContext(account_id=str(my_id), owner_name=owner_name)
+    logger.info(f"Logged in account: {owner_name} (@{my_username or 'no_username'}, id={my_id})")
 
-    if state.get("sticker_pack"):
-        await load_sticker_pack_into_cache(client, state["sticker_pack"])
+    if ctx.state.get("sticker_pack"):
+        await load_sticker_pack_into_cache(client, ctx, ctx.state["sticker_pack"])
 
     async def notify_saved(text: str) -> None:
         try:
             await client.send_message("me", text)
         except Exception as e:
-            logger.warning(f"Could not notify Saved Messages: {e}")
+            logger.warning(f"[{owner_name}] Could not notify Saved Messages: {e}")
 
     async def clean_command_msg(event) -> None:
         if event.chat_id != my_id:
@@ -601,60 +583,60 @@ async def run_userbot(start_web: bool = True) -> None:
         chat_id = event.chat_id
 
         if cmd == "stop":
-            if chat_id not in state["paused_chats"]:
-                state["paused_chats"].append(chat_id)
-                save_state(state)
+            if chat_id not in ctx.state["paused_chats"]:
+                ctx.state["paused_chats"].append(chat_id)
+                ctx.save_state()
             await clean_command_msg(event)
             chat = await event.get_chat()
             label = getattr(chat, "first_name", None) or getattr(chat, "title", None) or str(chat_id)
             await notify_saved(f"⏸️ Stopped auto-reply in **{label}** (`{chat_id}`). Send `.start` there to resume.")
 
         elif cmd in ("start", "resume"):
-            if chat_id in state["paused_chats"]:
-                state["paused_chats"].remove(chat_id)
-                save_state(state)
-            dm_tracker.pop(chat_id, None)
+            if chat_id in ctx.state["paused_chats"]:
+                ctx.state["paused_chats"].remove(chat_id)
+                ctx.save_state()
+            ctx.dm_tracker.pop(chat_id, None)
             await clean_command_msg(event)
             chat = await event.get_chat()
             label = getattr(chat, "first_name", None) or getattr(chat, "title", None) or str(chat_id)
             await notify_saved(f"▶️ Resumed auto-reply in **{label}** (`{chat_id}`).")
 
         elif cmd == "stopall":
-            state["global_paused"] = True
-            save_state(state)
+            ctx.state["global_paused"] = True
+            ctx.save_state()
             await clean_command_msg(event)
-            await notify_saved("🛑 Global auto-reply **PAUSED** across all DMs & groups. (Saved Messages still works.)")
+            await notify_saved("🛑 Global auto-reply **PAUSED** across all DMs. (Saved Messages still works.)")
 
         elif cmd == "startall":
-            state["global_paused"] = False
-            save_state(state)
+            ctx.state["global_paused"] = False
+            ctx.save_state()
             await clean_command_msg(event)
             await notify_saved("✅ Global auto-reply **ENABLED**.")
 
         elif cmd == "warnon":
-            state["warn_enabled"] = True
-            save_state(state)
+            ctx.state["warn_enabled"] = True
+            ctx.save_state()
             await clean_command_msg(event)
             await notify_saved("🔔 DM warning notice **ENABLED**.")
 
         elif cmd == "warnoff":
-            state["warn_enabled"] = False
-            save_state(state)
+            ctx.state["warn_enabled"] = False
+            ctx.save_state()
             await clean_command_msg(event)
             await notify_saved("🔕 DM warning notice **DISABLED**.")
 
         elif cmd == "whitelist":
-            if chat_id not in state["whitelisted_chats"]:
-                state["whitelisted_chats"].append(chat_id)
-                save_state(state)
-            dm_tracker.pop(chat_id, None)
+            if chat_id not in ctx.state["whitelisted_chats"]:
+                ctx.state["whitelisted_chats"].append(chat_id)
+                ctx.save_state()
+            ctx.dm_tracker.pop(chat_id, None)
             await clean_command_msg(event)
             await notify_saved(f"🛡️ Whitelisted chat `{chat_id}` (exempt from warning & auto-block).")
 
         elif cmd == "unwhitelist":
-            if chat_id in state["whitelisted_chats"]:
-                state["whitelisted_chats"].remove(chat_id)
-                save_state(state)
+            if chat_id in ctx.state["whitelisted_chats"]:
+                ctx.state["whitelisted_chats"].remove(chat_id)
+                ctx.save_state()
             await clean_command_msg(event)
             await notify_saved(f"Removed chat `{chat_id}` from whitelist.")
 
@@ -663,7 +645,7 @@ async def run_userbot(start_web: bool = True) -> None:
             if event.is_private and chat_id != my_id:
                 try:
                     await client(UnblockRequest(id=chat_id))
-                    dm_tracker.pop(chat_id, None)
+                    ctx.dm_tracker.pop(chat_id, None)
                     await notify_saved(f"🔓 Unblocked user `{chat_id}` and reset their DM counter.")
                 except Exception as e:
                     await notify_saved(f"❌ Could not unblock `{chat_id}`: {e}")
@@ -672,15 +654,16 @@ async def run_userbot(start_web: bool = True) -> None:
 
         elif cmd == "recap":
             await clean_command_msg(event)
-            hist = get_history(chat_id)
+            hist = ctx.get_history(chat_id)
             if not hist:
                 await notify_saved(f"📭 No recent messages in RAM for chat `{chat_id}`.")
                 return
             convo = "\n".join(f"{m['role'].upper()}: {m['content']}" for m in hist[-20:])
             summary = await generate_ai_reply(
+                ctx=ctx,
                 chat_id=my_id,
                 formatted_message=(
-                    f"Summarize what this person wanted in 2-3 short bullet points for {owner_display_name}, "
+                    f"Summarize what this person wanted in 2-3 short bullet points for {ctx.owner_display_name}, "
                     f"staying slightly cute/yandere:\n\n{convo}"
                 ),
                 is_saved_messages=True,
@@ -688,8 +671,8 @@ async def run_userbot(start_web: bool = True) -> None:
             await notify_saved(f"📝 **DM Recap (`{chat_id}`):**\n{summary}")
 
         elif cmd == "clear":
-            chat_histories.pop(str(chat_id), None)
-            dm_tracker.pop(chat_id, None)
+            ctx.chat_histories.pop(str(chat_id), None)
+            ctx.dm_tracker.pop(chat_id, None)
             await clean_command_msg(event)
             await notify_saved(f"🧹 Cleared RAM memory & DM counter for `{chat_id}`.")
 
@@ -697,7 +680,7 @@ async def run_userbot(start_web: bool = True) -> None:
             reply_msg = await event.get_reply_message()
             stickerset = extract_stickerset(reply_msg)
             if stickerset:
-                pack_name, count = await load_sticker_pack_into_cache(client, stickerset)
+                pack_name, count = await load_sticker_pack_into_cache(client, ctx, stickerset)
                 await clean_command_msg(event)
                 if count > 0:
                     await notify_saved(f"✨ Learned sticker pack `{pack_name}` ({count} emojis).")
@@ -749,22 +732,22 @@ async def run_userbot(start_web: bool = True) -> None:
                 await notify_saved(txt)
 
         elif cmd == "status":
-            paused_count = len(state["paused_chats"])
-            wl_count = len(state["whitelisted_chats"])
-            pack = state.get("sticker_pack") or "None"
-            g_status = "PAUSED 🛑" if state["global_paused"] else "ACTIVE ✅"
-            here_paused = "Yes ⏸️" if chat_id in state["paused_chats"] else "No ▶️"
-            warn_status = "ON 🔔" if state.get("warn_enabled", True) else "OFF 🔕"
-            afk_status = state.get("afk_reason") or "OFF"
+            paused_count = len(ctx.state["paused_chats"])
+            wl_count = len(ctx.state["whitelisted_chats"])
+            pack = ctx.state.get("sticker_pack") or "None"
+            g_status = "PAUSED 🛑" if ctx.state["global_paused"] else "ACTIVE ✅"
+            here_paused = "Yes ⏸️" if chat_id in ctx.state["paused_chats"] else "No ▶️"
+            warn_status = "ON 🔔" if ctx.state.get("warn_enabled", True) else "OFF 🔕"
+            afk_status = ctx.state.get("afk_reason") or "OFF"
             txt = (
                 f"**🤖 Yuno Userbot Status**\n"
-                f"• Account: `{me.first_name}` (`{my_id}`)\n"
+                f"• Account: `{ctx.owner_display_name}` (`{my_id}`)\n"
                 f"• Global Auto-Reply: **{g_status}**\n"
                 f"• This Chat Paused: **{here_paused}**\n"
-                f"• DM Warning: **{warn_status}** (AI Limit: `{state.get('max_ai_replies', 5)}`)\n"
+                f"• DM Warning: **{warn_status}** (AI Limit: `{ctx.state.get('max_ai_replies', 5)}`)\n"
                 f"• AFK Mode: `{afk_status}`\n"
                 f"• Paused / Whitelisted: `{paused_count}` / `{wl_count}`\n"
-                f"• RAM Cached Chats: `{len(chat_histories)}/{MAX_CACHED_CHATS}`\n"
+                f"• RAM Cached Chats: `{len(ctx.chat_histories)}/{MAX_CACHED_CHATS}`\n"
                 f"• Sticker Pack: `{pack}`\n"
                 f"• AI Engine: `Groq (openai/gpt-oss-120b + fallbacks)`"
             )
@@ -778,9 +761,9 @@ async def run_userbot(start_web: bool = True) -> None:
             help_txt = (
                 "**🌸 Yuno Advanced Userbot Commands**\n\n"
                 "**DM & Reply Control:**\n"
-                "• `.stop` / `.start` — Pause or resume bot in this chat\n"
+                "• `.stop` / `.start` — Pause or resume bot in this DM\n"
                 "• `.stopall` / `.startall` — Pause or resume everywhere\n"
-                "• `.whitelist` / `.unwhitelist` — Exempt chat from warning & auto-block\n"
+                "• `.whitelist` / `.unwhitelist` — Exempt DM from warning & auto-block\n"
                 "• `.unblock` — Unblock user in DM & reset their counter\n"
                 "• `.recap` — Summarize this DM's recent messages to Saved Messages\n"
                 "• `.setwarn <text|reset>` — Customize away warning message\n"
@@ -807,15 +790,15 @@ async def run_userbot(start_web: bool = True) -> None:
         arg = (event.pattern_match.group(1) or "").strip()
         await clean_command_msg(event)
         if not arg:
-            await notify_saved(f"Current warning message:\n`{get_warn_message()}`\n\nUse `.setwarn <text>` or `.setwarn reset`.")
+            await notify_saved(f"Current warning message:\n`{ctx.get_warn_message()}`\n\nUse `.setwarn <text>` or `.setwarn reset`.")
             return
         if arg.lower() == "reset":
-            state["warn_message"] = None
-            save_state(state)
-            await notify_saved(f"🔄 Reset DM warning message to default:\n`{get_warn_message()}`")
+            ctx.state["warn_message"] = None
+            ctx.save_state()
+            await notify_saved(f"🔄 Reset DM warning message to default:\n`{ctx.get_warn_message()}`")
         else:
-            state["warn_message"] = arg
-            save_state(state)
+            ctx.state["warn_message"] = arg
+            ctx.save_state()
             await notify_saved(f"🔔 Updated DM warning message:\n`{arg}`")
 
     @client.on(events.NewMessage(outgoing=True, pattern=r"^\.setlimit(?:\s+(\d+))?$"))
@@ -825,8 +808,8 @@ async def run_userbot(start_web: bool = True) -> None:
         if not arg or int(arg) < 1 or int(arg) > 50:
             await notify_saved("Usage: `.setlimit <1-50>` (default is `5`).")
             return
-        state["max_ai_replies"] = int(arg)
-        save_state(state)
+        ctx.state["max_ai_replies"] = int(arg)
+        ctx.save_state()
         await notify_saved(f"🔢 Updated DM AI reply limit after warning to `{arg}`.")
 
     @client.on(events.NewMessage(outgoing=True, pattern=r"^\.(afk|unafk)(?:\s+(.*))?$"))
@@ -835,13 +818,13 @@ async def run_userbot(start_web: bool = True) -> None:
         arg = (event.pattern_match.group(2) or "").strip()
         await clean_command_msg(event)
         if cmd == "unafk":
-            state["afk_reason"] = None
-            save_state(state)
+            ctx.state["afk_reason"] = None
+            ctx.save_state()
             await notify_saved("👋 AFK mode **OFF**.")
         else:
-            state["afk_reason"] = arg or "Busy right now"
-            save_state(state)
-            await notify_saved(f"🌙 AFK mode **ON**: `{state['afk_reason']}`")
+            ctx.state["afk_reason"] = arg or "Busy right now"
+            ctx.save_state()
+            await notify_saved(f"🌙 AFK mode **ON**: `{ctx.state['afk_reason']}`")
 
     @client.on(events.NewMessage(outgoing=True, pattern=r"^\.persona(?:\s+(.*))?$"))
     async def persona_handler(event):
@@ -851,12 +834,12 @@ async def run_userbot(start_web: bool = True) -> None:
             await notify_saved("Usage: `.persona <new instructions>` or `.persona reset`")
             return
         if arg.lower() == "reset":
-            state["custom_persona"] = None
-            save_state(state)
+            ctx.state["custom_persona"] = None
+            ctx.save_state()
             await notify_saved("🔄 Reset personality to default Yuno.")
         else:
-            state["custom_persona"] = arg
-            save_state(state)
+            ctx.state["custom_persona"] = arg
+            ctx.save_state()
             await notify_saved(f"🎭 Updated custom persona:\n`{arg}`")
 
     @client.on(events.NewMessage(outgoing=True, pattern=r"^\.tr(?:\s+(.*))?$"))
@@ -872,8 +855,9 @@ async def run_userbot(start_web: bool = True) -> None:
         except Exception:
             pass
         translated = await generate_ai_reply(
-            event.chat_id,
-            f"Translate the following text accurately into {target_lang}. Output ONLY the translation:\n\n{reply_msg.raw_text}",
+            ctx=ctx,
+            chat_id=event.chat_id,
+            formatted_message=f"Translate the following text accurately into {target_lang}. Output ONLY the translation:\n\n{reply_msg.raw_text}",
             extra_note="Ignore persona for this translation request and return only the clean translation.",
         )
         try:
@@ -891,8 +875,9 @@ async def run_userbot(start_web: bool = True) -> None:
         except Exception:
             pass
         reply = await generate_ai_reply(
-            event.chat_id,
-            f"[Owner asks]: {query}",
+            ctx=ctx,
+            chat_id=event.chat_id,
+            formatted_message=f"[Owner asks]: {query}",
             is_saved_messages=(event.chat_id == my_id),
             use_web_search=True,
         )
@@ -900,7 +885,7 @@ async def run_userbot(start_web: bool = True) -> None:
             await event.delete()
         except Exception:
             pass
-        await send_reply_with_sticker(client, event.chat_id, reply)
+        await send_reply_with_sticker(client, ctx, event.chat_id, reply)
 
     COMMAND_REGEX = re.compile(
         r"^\.(stop|start|resume|stopall|startall|status|clear|setpack|warnon|warnoff|setwarn|setlimit|whitelist|unwhitelist|unblock|recap|afk|unafk|persona|tr|save|del|info|id|ask|help)\b",
@@ -925,23 +910,22 @@ async def run_userbot(start_web: bool = True) -> None:
         if isinstance(sender, User) and (sender.bot or sender.id == 777000):
             return
 
-        # Auto-learn sticker pack when owner sends a sticker in Saved Messages
         if is_saved and event.sticker:
             stickerset = extract_stickerset(event.message)
             if stickerset:
-                pack_name, count = await load_sticker_pack_into_cache(client, stickerset)
+                pack_name, count = await load_sticker_pack_into_cache(client, ctx, stickerset)
                 if pack_name and count > 0:
                     await notify_saved(f"ooh new sticker pack `{pack_name}`~ learned {count} emojis! 😌✨")
 
-        # Owner manually replied in DM or group -> reset DM warn/reply counter!
+        # Owner manually replied in DM -> reset DM warn/reply counter!
         if event.out and not is_saved:
-            dm_tracker.pop(chat_id, None)
+            ctx.dm_tracker.pop(chat_id, None)
             if text:
-                add_history(chat_id, "assistant", text)
+                ctx.add_history(chat_id, "assistant", text)
             return
 
         if not is_saved:
-            if state["global_paused"] or chat_id in state["paused_chats"]:
+            if ctx.state["global_paused"] or chat_id in ctx.state["paused_chats"]:
                 return
 
         # DM-only: ignore all groups and channels
@@ -950,23 +934,23 @@ async def run_userbot(start_web: bool = True) -> None:
 
         # Anti-spam cooldown (skip for Saved Messages)
         now = time.monotonic()
-        if not is_saved and now - last_reply_ts.get(chat_id, 0.0) < COOLDOWN_SECONDS:
+        if not is_saved and now - ctx.last_reply_ts.get(chat_id, 0.0) < COOLDOWN_SECONDS:
             return
 
         # DM Warning -> N AI Replies -> Silence -> Auto-Block Flow
         extra_note = ""
         if event.is_private and not is_saved:
-            max_replies = int(state.get("max_ai_replies", 5))
+            max_replies = int(ctx.state.get("max_ai_replies", 5))
             action = evaluate_dm_action(
                 chat_id=chat_id,
-                tracker=dm_tracker,
+                tracker=ctx.dm_tracker,
                 max_replies=max_replies,
-                warn_enabled=bool(state.get("warn_enabled", True)),
-                is_whitelisted=(chat_id in state["whitelisted_chats"]),
+                warn_enabled=bool(ctx.state.get("warn_enabled", True)),
+                is_whitelisted=(chat_id in ctx.state["whitelisted_chats"]),
             )
             if action == "warn":
-                last_reply_ts[chat_id] = now
-                warn_text = get_warn_message()
+                ctx.last_reply_ts[chat_id] = now
+                warn_text = ctx.get_warn_message()
                 warn_img = get_warn_image_url()
                 if warn_img:
                     try:
@@ -981,7 +965,7 @@ async def run_userbot(start_web: bool = True) -> None:
             if action == "block":
                 try:
                     await client(BlockRequest(id=chat_id))
-                    dm_tracker.pop(chat_id, None)
+                    ctx.dm_tracker.pop(chat_id, None)
                     sender_name = getattr(sender, "first_name", None) or str(chat_id)
                     await notify_saved(
                         f"🚫 Auto-blocked **{sender_name}** (`{chat_id}`) for spamming after the {max_replies}-message AI limit."
@@ -990,15 +974,13 @@ async def run_userbot(start_web: bool = True) -> None:
                     logger.warning(f"Failed to block {chat_id}: {e}")
                 return
 
-            used = dm_tracker.get(chat_id, {}).get("ai_count", 0)
+            used = ctx.dm_tracker.get(chat_id, {}).get("ai_count", 0)
             extra_note = (
-                f"CONTEXT: Your master ({owner_display_name}) is not active right now. The user already received the away warning. "
+                f"CONTEXT: Your master ({ctx.owner_display_name}) is not active right now. The user already received the away warning. "
                 f"This is AI reply {used}/{max_replies} before you stop replying."
             )
 
-        # Extract content (text, voice note, photo, or sticker)
         user_content = text.strip()
-
         if event.voice or event.audio:
             try:
                 voice_bytes = await event.download_media(bytes)
@@ -1029,10 +1011,11 @@ async def run_userbot(start_web: bool = True) -> None:
             re.search(r"\b(news|latest|today|weather|score|price|who is|what happened)\b", user_content, re.I)
         )
 
-        last_reply_ts[chat_id] = now
+        ctx.last_reply_ts[chat_id] = now
         try:
             async with client.action(chat_id, "typing"):
                 reply = await generate_ai_reply(
+                    ctx=ctx,
                     chat_id=chat_id,
                     formatted_message=formatted,
                     is_saved_messages=is_saved,
@@ -1046,6 +1029,7 @@ async def run_userbot(start_web: bool = True) -> None:
         except Exception as e:
             logger.warning(f"Typing action failed in {chat_id}: {e}")
             reply = await generate_ai_reply(
+                ctx=ctx,
                 chat_id=chat_id,
                 formatted_message=formatted,
                 is_saved_messages=is_saved,
@@ -1053,12 +1037,10 @@ async def run_userbot(start_web: bool = True) -> None:
                 extra_note=extra_note,
             )
 
-        reply_to = None if event.is_private else event.id
         cleaned_reply, is_urgent, is_rude = extract_flags(reply, user_content)
 
-        # Urgent notification to Saved Messages
         if not is_saved and is_urgent:
-            entry = dm_tracker.setdefault(
+            entry = ctx.dm_tracker.setdefault(
                 chat_id,
                 {"warned": False, "ai_count": 0, "post_limit_count": 0, "rude_count": 0, "urgent_notified": False},
             )
@@ -1068,9 +1050,8 @@ async def run_userbot(start_web: bool = True) -> None:
                     f"🚨 **Urgent DM from {sender_name}** (`{chat_id}`):\n> {user_content[:400]}"
                 )
 
-        # Block after 3 rude messages
-        if not is_saved and is_rude and chat_id not in state["whitelisted_chats"]:
-            entry = dm_tracker.setdefault(
+        if not is_saved and is_rude and chat_id not in ctx.state["whitelisted_chats"]:
+            entry = ctx.dm_tracker.setdefault(
                 chat_id,
                 {"warned": False, "ai_count": 0, "post_limit_count": 0, "rude_count": 0, "urgent_notified": False},
             )
@@ -1079,10 +1060,10 @@ async def run_userbot(start_web: bool = True) -> None:
                 try:
                     await client.send_message(
                         chat_id,
-                        f"that's 3 rude messages. nobody talks like that around {owner_display_name}. blocked 🔪🚫",
+                        f"that's 3 rude messages. nobody talks like that around {ctx.owner_display_name}. blocked 🔪🚫",
                     )
                     await client(BlockRequest(id=chat_id))
-                    dm_tracker.pop(chat_id, None)
+                    ctx.dm_tracker.pop(chat_id, None)
                     await notify_saved(
                         f"🚫 Auto-blocked **{sender_name}** (`{chat_id}`) after 3 rude messages."
                     )
@@ -1090,19 +1071,73 @@ async def run_userbot(start_web: bool = True) -> None:
                     logger.warning(f"Failed to block rude user {chat_id}: {e}")
                 return
 
-        await send_reply_with_sticker(client, chat_id, cleaned_reply, reply_to_msg_id=reply_to)
+        await send_reply_with_sticker(client, ctx, chat_id, cleaned_reply)
 
-    notice_task = asyncio.create_task(run_personal_notice_bot()) if TELEGRAM_BOT_TOKEN else None
-    logger.info("Yuno Telethon Userbot is online! Send .help in Saved Messages.")
     try:
         await client.run_until_disconnected()
     finally:
-        if notice_task:
-            notice_task.cancel()
+        await client.disconnect()
+
+
+# ─── Interactive Login Helper ─────────────────────────────────────────────────
+async def generate_string_session() -> None:
+    if not API_ID or not API_ID.isdigit() or not API_HASH:
+        print("Error: Set a valid numeric TELEGRAM_API_ID and TELEGRAM_API_HASH in .env first.")
+        sys.exit(1)
+    async with TelegramClient(StringSession(), int(API_ID), API_HASH) as client:
+        session_str = client.session.save()
+        me = await client.get_me()
+        print(f"\n✅ Login successful for {me.first_name} (id={me.id})!")
+        print("Add this to TELEGRAM_STRING_SESSION (or comma-separated in TELEGRAM_STRING_SESSIONS):\n")
+        print(f"{session_str}\n")
+
+
+# ─── Main Multi-Account Runner ────────────────────────────────────────────────
+async def _run_resilient(label: str, coro_factory) -> None:
+    while True:
+        try:
+            await coro_factory()
+            return
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.error(f"[{label}] crashed: {e}. Restarting in 5s...")
+            await asyncio.sleep(5)
+
+
+async def run_all_accounts() -> None:
+    if not API_ID or not API_ID.isdigit() or not API_HASH:
+        logger.error("Missing or invalid TELEGRAM_API_ID / TELEGRAM_API_HASH in .env")
+        return
+    if not GROQ_API_KEY:
+        logger.error("Missing GROQ_API_KEY in .env.")
+        return
+
+    await start_webserver()
+
+    sessions = get_configured_sessions()
+    tasks = []
+
+    if sessions:
+        logger.info(f"Starting {len(sessions)} Telegram userbot account(s) in one container...")
+        for idx, sess in enumerate(sessions, start=1):
+            tasks.append(
+                asyncio.create_task(
+                    _run_resilient(f"Account-{idx}", lambda s=sess: run_single_account(s))
+                )
+            )
+    else:
+        logger.info("No StringSession found; falling back to local session file...")
+        tasks.append(asyncio.create_task(_run_resilient("LocalAccount", lambda: run_single_account(None))))
+
+    if TELEGRAM_BOT_TOKEN:
+        tasks.append(asyncio.create_task(_run_resilient("NoticeBot", run_personal_notice_bot)))
+
+    await asyncio.gather(*tasks)
 
 
 if __name__ == "__main__":
     if "--login" in sys.argv:
         asyncio.run(generate_string_session())
     else:
-        asyncio.run(run_userbot())
+        asyncio.run(run_all_accounts())
