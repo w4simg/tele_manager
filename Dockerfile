@@ -14,5 +14,5 @@ RUN pip install --no-cache-dir -r requirements.txt
 # Copy the rest of the code
 COPY . .
 
-# Command to run the bot
-CMD ["python", "telegram_bot.py"]
+# Command to run both bots together in one container
+CMD ["python", "run_all.py"]

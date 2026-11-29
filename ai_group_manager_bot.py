@@ -396,19 +396,24 @@ async def generate_string_session() -> None:
 
 
 # ─── Main Userbot ─────────────────────────────────────────────────────────────
-async def run_userbot() -> None:
+async def run_userbot(start_web: bool = True) -> None:
     if not API_ID or not API_ID.isdigit() or not API_HASH:
         logger.error("Missing or invalid TELEGRAM_API_ID / TELEGRAM_API_HASH in .env")
-        sys.exit(1)
+        return
     if not GROQ_API_KEY and not GEMINI_API_KEY:
         logger.error("Missing GROQ_API_KEY and GEMINI_API_KEY in .env (need at least one).")
-        sys.exit(1)
+        return
 
-    await start_webserver()
+    if start_web:
+        await start_webserver()
 
     session = StringSession(STRING_SESSION) if STRING_SESSION else SESSION_FILE
     client = TelegramClient(session, int(API_ID), API_HASH)
-    await client.start()
+    await client.connect()
+    if not await client.is_user_authorized():
+        logger.error("Telethon session is not authorized! Run `python ai_group_manager_bot.py --login` first.")
+        await client.disconnect()
+        return
 
     me = await client.get_me()
     my_id = me.id

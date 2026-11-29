@@ -16,6 +16,7 @@ from dotenv import load_dotenv
 from google import genai
 from google.genai import types as gtypes
 from telegram import Update, ChatPermissions, BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto
+from telegram.error import Conflict
 from telegram.ext import (
     Application, CommandHandler, MessageHandler, CallbackQueryHandler,
     filters, ContextTypes
@@ -1040,8 +1041,7 @@ def start_dummy_server():
         print(f"Warning: Could not start dummy web server on port {port}: {e}")
 
 # ─── Main ─────────────────────────────────────────────────────────────────────
-def main() -> None:
-    start_dummy_server()
+def build_application() -> Application:
     application = Application.builder().token(telegram_bot_token).build()
 
     async def post_init(app: Application) -> None:
@@ -1068,7 +1068,6 @@ def main() -> None:
         print("All commands registered with Telegram OK")
 
     application.post_init = post_init
-    # Inactive check-in repeating job disabled to stop periodic reminder messages
 
     application.add_handler(CommandHandler("start",        start))
     application.add_handler(CommandHandler("help",         cmd_help))
@@ -1094,6 +1093,48 @@ def main() -> None:
     application.add_handler(MessageHandler(filters.PHOTO, handle_photo_message))
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
 
+    async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if isinstance(context.error, Conflict):
+            print("[Polling Conflict] Waiting for old instance to shut down...")
+        else:
+            print(f"[Bot Error] {context.error}")
+
+    application.add_error_handler(on_error)
+
+    return application
+
+
+async def run_bot_async() -> None:
+    """Runs the Bot API bot inside an existing asyncio event loop."""
+    application = build_application()
+
+    def on_polling_error(err: Exception) -> None:
+        if isinstance(err, Conflict):
+            print("[Polling Conflict] Old instance still closing, retrying...")
+        else:
+            print(f"[Polling Error] {err}")
+
+    async with application:
+        if application.post_init:
+            await application.post_init(application)
+        await application.start()
+        await application.updater.start_polling(
+            allowed_updates=Update.ALL_TYPES,
+            drop_pending_updates=True,
+            error_callback=on_polling_error,
+        )
+        print("Yuno Bot API is online!")
+        print("Primary: Gemini 2.5 Flash | Fallback: Groq (openai/gpt-oss-120b)")
+        try:
+            await asyncio.Event().wait()
+        finally:
+            await application.updater.stop()
+            await application.stop()
+
+
+def main() -> None:
+    start_dummy_server()
+    application = build_application()
     print("Yuno is online!")
     print("Primary: Gemini 2.5 Flash | Fallback: Groq (openai/gpt-oss-120b)")
     application.run_polling(allowed_updates=Update.ALL_TYPES)
