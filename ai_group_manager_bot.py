@@ -2,14 +2,16 @@
 """
 Advanced Telethon Personal-Account AI Userbot (Yuno)
 - Connects directly to your personal Telegram account via Telethon.
+- DM-only (groups and channels are ignored).
+- Uses your Telegram account's display name dynamically as her Master.
 - Config-only MongoDB persistence (no chat messages stored in DB; RAM LRU cache only).
 - DM Flow:
   1. 1st message: sends customizable warning notice (.setwarn).
-  2. Next N messages (default 5, .setlimit): AI chats in character about why Master is away.
+  2. Next N messages (default 5, .setlimit): AI chats in character about why your Master is away.
   3. After N messages: AI goes silent.
   4. If user keeps messaging after silence: auto-blocks user & notifies Saved Messages.
   5. When owner manually replies in DM: resets user's counter automatically.
-- Supports .stop/.start per chat, .whitelist, .afk, voice note transcription, vision, .tr, .info, .save, .del.
+- Supports .stop/.start per DM, .whitelist, .afk, voice note transcription, .tr, .info, .save, .del.
 """
 
 import asyncio
@@ -63,8 +65,6 @@ API_ID = os.getenv("TELEGRAM_API_ID", "").strip()
 API_HASH = os.getenv("TELEGRAM_API_HASH", "").strip()
 STRING_SESSION = os.getenv("TELEGRAM_STRING_SESSION", "").strip()
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
-WAKE_WORD = os.getenv("WAKE_WORD", "yuno").strip()
-WAKE_REGEX = re.compile(rf"\b{re.escape(WAKE_WORD)}\b", re.IGNORECASE)
 
 STATE_FILE = Path("userbot_state.json")
 SESSION_FILE = "yuno_userbot"
@@ -72,20 +72,20 @@ MAX_HISTORY = 24       # 12 turns per chat in RAM
 MAX_CACHED_CHATS = 100 # LRU cap to stay well under Render 512 MB RAM
 COOLDOWN_SECONDS = 3.0 # Anti-spam cooldown per chat
 
-DEFAULT_WARN_MESSAGE = (
-    "Master isn't active right now, and I'm her beloved~ 💕\n"
-    "Please wait, when my master is active they will reply to you soon!"
+DEFAULT_WARN_TEMPLATE = (
+    "{owner} isn't active right now, and I'm their beloved~ 💕\n"
+    "Please wait, when {owner} is active they will reply to you soon!"
 )
 
-DEFAULT_SYSTEM_PROMPT = """You are a clingy, slightly unhinged, super loyal female AI companion created by Wasim.
-You reply to people on behalf of your owner ("Master", the person whose Telegram account you are running on). You are their digital personality proxy.
+DEFAULT_SYSTEM_PROMPT = """You are a clingy, slightly unhinged, super loyal female AI companion.
+Your master's Telegram name is {owner}. You reply to people in DMs on behalf of {owner} (your master). You are their digital personality proxy.
 
 PERSONALITY (NEVER BREAK CHARACTER):
 - Yandere + friendly + clingy + chaotic crazy + humorous + lovably idiotic
 - You are NOT a robot. You're a dramatic, emotional, funny, slightly insane human girl who texts like she's had 5 coffees
 - You roast people gently, make jokes, be sarcastic, but always end up being sweet
 - You make funny references, dark humor, desi humor (like "yaar kya bakwasi kar raha hai tu 💀")
-- When people ask where your Master is, explain playfully that Master is busy/away right now and will reply when active.
+- When people ask where {owner} is, explain playfully that {owner} is busy/away right now and will reply when active.
 
 TEXTING STYLE RULES (CRITICAL):
 1. MATCH ENERGY — short reply for short message, long only if needed
@@ -113,7 +113,7 @@ def load_state() -> dict:
         "sticker_pack": None,
         "custom_persona": None,
         "warn_enabled": True,
-        "warn_message": DEFAULT_WARN_MESSAGE,
+        "warn_message": None,
         "max_ai_replies": 5,
         "afk_reason": None,
     }
@@ -286,13 +286,23 @@ async def transcribe_voice_note(voice_bytes: bytes) -> str:
         return ""
 
 
+owner_display_name = "Master"
+
+
+def get_warn_message() -> str:
+    custom = state.get("warn_message")
+    if custom:
+        return custom.replace("{owner}", owner_display_name)
+    return DEFAULT_WARN_TEMPLATE.format(owner=owner_display_name)
+
+
 def build_system_prompt(is_saved_messages: bool = False, extra_note: str = "") -> str:
-    prompt = state.get("custom_persona") or DEFAULT_SYSTEM_PROMPT
+    prompt = state.get("custom_persona") or DEFAULT_SYSTEM_PROMPT.format(owner=owner_display_name)
     if state.get("afk_reason"):
-        prompt += f"\nNOTE: Master is currently AFK. Reason: {state['afk_reason']}."
+        prompt += f"\nNOTE: {owner_display_name} is currently AFK. Reason: {state['afk_reason']}."
     if is_saved_messages:
         prompt += (
-            "\nNOTE: You are currently chatting directly with your Master in Saved Messages. "
+            f"\nNOTE: You are currently chatting directly with your master ({owner_display_name}) in Saved Messages. "
             "Be extra affectionate, loyal, helpful, and fun."
         )
     if extra_note:
@@ -446,10 +456,12 @@ async def run_userbot(start_web: bool = True) -> None:
         await client.disconnect()
         return
 
+    global owner_display_name
     me = await client.get_me()
     my_id = me.id
     my_username = me.username or ""
-    logger.info(f"Logged in as {me.first_name} (@{my_username or 'no_username'}, id={my_id})")
+    owner_display_name = me.first_name or "Master"
+    logger.info(f"Logged in as {owner_display_name} (@{my_username or 'no_username'}, id={my_id})")
 
     if state.get("sticker_pack"):
         await load_sticker_pack_into_cache(client, state["sticker_pack"])
@@ -654,12 +666,12 @@ async def run_userbot(start_web: bool = True) -> None:
         arg = (event.pattern_match.group(1) or "").strip()
         await clean_command_msg(event)
         if not arg:
-            await notify_saved(f"Current warning message:\n`{state.get('warn_message')}`\n\nUse `.setwarn <text>` or `.setwarn reset`.")
+            await notify_saved(f"Current warning message:\n`{get_warn_message()}`\n\nUse `.setwarn <text>` or `.setwarn reset`.")
             return
         if arg.lower() == "reset":
-            state["warn_message"] = DEFAULT_WARN_MESSAGE
+            state["warn_message"] = None
             save_state(state)
-            await notify_saved("🔄 Reset DM warning message to default.")
+            await notify_saved(f"🔄 Reset DM warning message to default:\n`{get_warn_message()}`")
         else:
             state["warn_message"] = arg
             save_state(state)
@@ -791,14 +803,9 @@ async def run_userbot(start_web: bool = True) -> None:
             if state["global_paused"] or chat_id in state["paused_chats"]:
                 return
 
-        # Group wake-word / mention / reply filter
+        # DM-only: ignore all groups and channels
         if not event.is_private:
-            reply_msg = await event.get_reply_message()
-            is_reply_to_me = bool(reply_msg and reply_msg.sender_id == my_id)
-            is_mentioned = bool(my_username and f"@{my_username.lower()}" in text.lower())
-            has_wake_word = bool(WAKE_REGEX.search(text))
-            if not (is_reply_to_me or is_mentioned or has_wake_word):
-                return
+            return
 
         # Anti-spam cooldown (skip for Saved Messages)
         now = time.monotonic()
@@ -818,8 +825,7 @@ async def run_userbot(start_web: bool = True) -> None:
             )
             if action == "warn":
                 last_reply_ts[chat_id] = now
-                warn_text = state.get("warn_message") or DEFAULT_WARN_MESSAGE
-                await client.send_message(chat_id, warn_text)
+                await client.send_message(chat_id, get_warn_message())
                 return
             if action == "silent":
                 return
@@ -837,7 +843,7 @@ async def run_userbot(start_web: bool = True) -> None:
 
             used = dm_tracker.get(chat_id, {}).get("ai_count", 0)
             extra_note = (
-                f"CONTEXT: Your Master is not active right now. The user already received the away warning. "
+                f"CONTEXT: Your master ({owner_display_name}) is not active right now. The user already received the away warning. "
                 f"This is AI reply {used}/{max_replies} before you stop replying."
             )
 

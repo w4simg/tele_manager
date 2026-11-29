@@ -1,10 +1,9 @@
 """
-Shared MongoDB persistence helper (config-only, zero message-log bloat) for:
-- ai_group_manager_bot.py (Telethon userbot)
-- telegram_bot.py (Gasai Yuno Bot API bot)
+Shared MongoDB persistence helper (config-only, zero message-log bloat) for
+ai_group_manager_bot.py (Telethon userbot).
 
 Reads MONGO_URI (or MONGODB_URI) and optional MONGO_DB_NAME (default: yuno_bot).
-Falls back gracefully to local JSON / in-memory if MONGO_URI is not configured.
+Falls back gracefully to local JSON if MONGO_URI is not configured.
 """
 
 import logging
@@ -90,30 +89,3 @@ def save_userbot_config(config: dict[str, Any]) -> None:
         )
     except Exception as e:
         logger.warning(f"MongoDB save_userbot_config error: {e}")
-
-
-# ─── Bot API (telegram_bot.py) Config ─────────────────────────────────────────
-def load_bot_settings() -> dict[str, Any]:
-    db = get_db()
-    if db is None:
-        return {}
-    try:
-        doc = db["bot_config"].find_one({"_id": "settings"})
-        return doc if doc else {}
-    except Exception as e:
-        logger.warning(f"MongoDB load_bot_settings error: {e}")
-        return {}
-
-
-def save_bot_setting(key: str, value: Any) -> None:
-    db = get_db()
-    if db is None:
-        return
-    try:
-        db["bot_config"].update_one(
-            {"_id": "settings"},
-            {"$set": {key: value}},
-            upsert=True,
-        )
-    except Exception as e:
-        logger.warning(f"MongoDB save_bot_setting error: {e}")
