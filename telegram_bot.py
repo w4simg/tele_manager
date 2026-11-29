@@ -13,8 +13,6 @@ import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 from dotenv import load_dotenv
-from google import genai
-from google.genai import types as gtypes
 from telegram import Update, ChatPermissions, BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto
 from telegram.error import Conflict
 from telegram.ext import (
@@ -28,12 +26,11 @@ import db
 # ─── Config ───────────────────────────────────────────────────────────────────
 load_dotenv()
 
-gemini_api_key     = os.getenv("GEMINI_API_KEY")
 groq_api_key       = os.getenv("GROQ_API_KEY")
 telegram_bot_token = os.getenv("TELEGRAM_BOT_TOKEN")
 
-if not gemini_api_key or not telegram_bot_token:
-    print("Error: Missing GEMINI_API_KEY or TELEGRAM_BOT_TOKEN in .env file.")
+if not groq_api_key or not telegram_bot_token:
+    print("Error: Missing GROQ_API_KEY or TELEGRAM_BOT_TOKEN in .env file.")
     sys.exit(1)
 
 STICKER_PACK_NAME  = "dorodoroxjamie"
@@ -120,20 +117,13 @@ muted_users:         set   = set()
 user_warnings:       dict  = defaultdict(int)
 username_history:    dict  = {}
 
-# ─── Gemini client ────────────────────────────────────────────────────────────
-try:
-    gemini_client = genai.Client(api_key=gemini_api_key)
-except Exception as e:
-    print(f"Error initializing Gemini client: {e}")
-    sys.exit(1)
-
 # ─── Groq client ─────────────────────────────────────────────────────────────
 groq_client = None
 if groq_api_key:
     try:
         from groq import Groq
         groq_client = Groq(api_key=groq_api_key)
-        print("Groq fallback ready.")
+        print("Groq AI ready.")
     except ImportError:
         print("Warning: groq not installed.")
 
@@ -166,24 +156,7 @@ def add_to_history(chat_id: int, role: str, text: str):
 def clear_history(chat_id: int):
     user_history.pop(chat_id, None)
 
-# ─── AI helpers ───────────────────────────────────────────────────────────────
-def _ask_gemini_sync(chat_id: int, user_input: str) -> str:
-    history = get_history(chat_id)
-    gemini_history = [
-        gtypes.Content(role=role, parts=[gtypes.Part(text=text)])
-        for role, text in history
-    ]
-    chat = gemini_client.chats.create(
-        model='gemini-2.5-flash',
-        config=gtypes.GenerateContentConfig(
-            system_instruction=sys_prompt,
-            tools=[search_duckduckgo]
-        ),
-        history=gemini_history
-    )
-    response = chat.send_message(user_input)
-    return response.text or "..."
-
+# ─── AI helpers (Groq only) ───────────────────────────────────────────────────
 def _ask_groq_sync(chat_id: int, user_input: str) -> str:
     if not groq_client:
         return "omg my brain stopped... try again \U0001f97a"
@@ -192,13 +165,11 @@ def _ask_groq_sync(chat_id: int, user_input: str) -> str:
     for role, text in history:
         messages.append({"role": "assistant" if role == "model" else "user", "content": text})
     messages.append({"role": "user", "content": user_input})
-    
+
     models_to_try = [
         "openai/gpt-oss-120b",
-        "llama-3.3-70b-versatile",
-        "llama-3.1-8b-instant",
+        "qwen/qwen3.8-27b",
         "openai/gpt-oss-20b",
-        "groq/compound"
     ]
     for model_name in models_to_try:
         try:
@@ -219,63 +190,17 @@ def _ask_groq_sync(chat_id: int, user_input: str) -> str:
 async def get_ai_reply(chat_id: int, user_input: str) -> str:
     loop = asyncio.get_running_loop()
     try:
-        reply = await loop.run_in_executor(None, _ask_gemini_sync, chat_id, user_input)
+        reply = await loop.run_in_executor(None, _ask_groq_sync, chat_id, user_input)
         add_to_history(chat_id, "user", user_input)
         add_to_history(chat_id, "model", reply)
         return reply
-    except Exception as e:
-        err = str(e)
-        print(f"[AI error] {err}")
-        if groq_client:
-            print(f"[Gemini fallback -> Groq] for {chat_id}")
-            try:
-                reply = await loop.run_in_executor(None, _ask_groq_sync, chat_id, user_input)
-                add_to_history(chat_id, "user", user_input)
-                add_to_history(chat_id, "model", reply)
-                return reply
-            except Exception as ge:
-                print(f"[Groq failed] {ge}")
-                return "omg both brains fried \U0001f975 give me 60 sec!!"
-        elif '429' in err or '503' in err:
-            return "omg too fast babu! 60 secs please \u2764\ufe0f"
-        else:
-            return "ugh something broke lol. what were you saying? \U0001f914"
-
-def _ask_gemini_vision_sync(chat_id: int, caption: str, image_bytes_list: list[bytes]) -> str:
-    history = get_history(chat_id)
-    gemini_history = [
-        gtypes.Content(role=role, parts=[gtypes.Part(text=text)])
-        for role, text in history
-    ]
-    chat = gemini_client.chats.create(
-        model='gemini-2.5-flash',
-        config=gtypes.GenerateContentConfig(
-            system_instruction=sys_prompt,
-            tools=[search_duckduckgo]
-        ),
-        history=gemini_history
-    )
-    
-    parts = []
-    user_prompt = caption.strip() if caption else "what is in this photo? react to it in your cute witty style!"
-    parts.append(gtypes.Part(text=user_prompt))
-
-    for img_bytes in image_bytes_list:
-        parts.append(gtypes.Part.from_bytes(data=img_bytes, mime_type="image/jpeg"))
-
-    response = chat.send_message(parts)
-    return response.text or "..."
+    except Exception as ge:
+        print(f"[Groq failed] {ge}")
+        return "omg brain fried \U0001f975 give me 60 sec!!"
 
 async def get_ai_vision_reply(chat_id: int, caption: str, image_bytes_list: list[bytes]) -> str:
-    loop = asyncio.get_running_loop()
-    try:
-        reply = await loop.run_in_executor(None, _ask_gemini_vision_sync, chat_id, caption, image_bytes_list)
-        add_to_history(chat_id, "user", caption or "[Uploaded photo]")
-        add_to_history(chat_id, "model", reply)
-        return reply
-    except Exception as e:
-        print(f"[Vision AI Error] {e}")
-        return "omg cute photo!! \U0001f4a1 what should we talk about?"
+    prompt = caption.strip() if caption else "[User sent a cute photo]"
+    return await get_ai_reply(chat_id, f"[Photo]: {prompt}")
 
 # ─── Sticker helpers ──────────────────────────────────────────────────────────
 async def load_sticker_pack(bot) -> None:
@@ -1140,8 +1065,7 @@ async def run_bot_async() -> None:
             drop_pending_updates=True,
             error_callback=on_polling_error,
         )
-        print("Yuno Bot API is online!")
-        print("Primary: Gemini 2.5 Flash | Fallback: Groq (openai/gpt-oss-120b)")
+        print("Yuno Bot API is online! (Groq AI)")
         try:
             await asyncio.Event().wait()
         finally:
@@ -1152,8 +1076,7 @@ async def run_bot_async() -> None:
 def main() -> None:
     start_dummy_server()
     application = build_application()
-    print("Yuno is online!")
-    print("Primary: Gemini 2.5 Flash | Fallback: Groq (openai/gpt-oss-120b)")
+    print("Yuno is online! (Groq AI)")
     application.run_polling(allowed_updates=Update.ALL_TYPES)
 
 if __name__ == "__main__":

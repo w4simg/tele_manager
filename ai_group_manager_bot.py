@@ -42,13 +42,6 @@ from telethon.tl.types import (
 import db
 
 try:
-    from google import genai
-    from google.genai import types as gtypes
-    HAS_GEMINI = True
-except ImportError:
-    HAS_GEMINI = False
-
-try:
     from ddgs import DDGS
     HAS_DDGS = True
 except ImportError:
@@ -70,7 +63,6 @@ API_ID = os.getenv("TELEGRAM_API_ID", "").strip()
 API_HASH = os.getenv("TELEGRAM_API_HASH", "").strip()
 STRING_SESSION = os.getenv("TELEGRAM_STRING_SESSION", "").strip()
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 WAKE_WORD = os.getenv("WAKE_WORD", "yuno").strip()
 WAKE_REGEX = re.compile(rf"\b{re.escape(WAKE_WORD)}\b", re.IGNORECASE)
 
@@ -158,7 +150,6 @@ dm_tracker: dict[int, dict] = {}
 last_reply_ts: dict[int, float] = {}
 sticker_cache: dict[str, list] = {}
 
-gemini_client = genai.Client(api_key=GEMINI_API_KEY) if (HAS_GEMINI and GEMINI_API_KEY) else None
 groq_client = AsyncGroq(api_key=GROQ_API_KEY) if GROQ_API_KEY else None
 
 
@@ -319,7 +310,6 @@ def build_system_prompt(is_saved_messages: bool = False, extra_note: str = "") -
 async def generate_ai_reply(
     chat_id: int,
     formatted_message: str,
-    image_bytes: bytes | None = None,
     is_saved_messages: bool = False,
     use_web_search: bool = False,
     extra_note: str = "",
@@ -334,87 +324,31 @@ async def generate_ai_reply(
         if search_res:
             web_context = f"\n\n[Live Web Search Results]:\n{search_res}"
 
-    # 1) Image Vision -> Gemini 2.5 Flash
-    if image_bytes and gemini_client:
-        try:
-            def _vision():
-                contents = [
-                    gtypes.Part.from_bytes(data=image_bytes, mime_type="image/jpeg"),
-                    f"{formatted_message}{web_context}",
-                ]
-                resp = gemini_client.models.generate_content(
-                    model="gemini-2.5-flash",
-                    contents=contents,
-                    config=gtypes.GenerateContentConfig(
-                        system_instruction=system_prompt,
-                        temperature=0.85,
-                    ),
-                )
-                return resp.text or ""
-
-            loop = asyncio.get_running_loop()
-            reply = await loop.run_in_executor(None, _vision)
-            if reply:
-                add_history(chat_id, "user", formatted_message)
-                add_history(chat_id, "assistant", reply)
-                return reply
-        except Exception as e:
-            logger.error(f"Gemini vision error: {e}")
-
-    # 2) Primary Text AI -> Groq (llama-3.3-70b-versatile)
+    # Groq (multi-model fallback list)
     if groq_client:
         messages_payload = [{"role": "system", "content": system_prompt}]
         for msg in history:
             messages_payload.append({"role": msg["role"], "content": msg["content"]})
         messages_payload.append({"role": "user", "content": f"{formatted_message}{web_context}"})
 
-        try:
-            completion = await groq_client.chat.completions.create(
-                model="llama-3.3-70b-versatile",
-                messages=messages_payload,
-                temperature=0.85,
-                max_tokens=600,
-            )
-            reply = completion.choices[0].message.content or ""
-            if reply:
-                add_history(chat_id, "user", formatted_message)
-                add_history(chat_id, "assistant", reply)
-                return reply
-        except Exception as e:
-            logger.error(f"Groq error (falling back to Gemini): {e}")
-
-    # 3) Fallback Text AI -> Gemini 2.5 Flash
-    if gemini_client:
-        try:
-            def _gemini_text():
-                hist_text = "\n".join(
-                    f"{m['role'].upper()}: {m['content']}" for m in history[-10:]
+        for groq_model in ("openai/gpt-oss-120b", "qwen/qwen3.8-27b", "openai/gpt-oss-20b"):
+            try:
+                completion = await groq_client.chat.completions.create(
+                    model=groq_model,
+                    messages=messages_payload,
+                    temperature=0.85,
+                    max_tokens=600,
                 )
-                prompt = (
-                    f"{hist_text}\nUSER: {formatted_message}{web_context}"
-                    if hist_text
-                    else f"{formatted_message}{web_context}"
-                )
-                resp = gemini_client.models.generate_content(
-                    model="gemini-2.5-flash",
-                    contents=prompt,
-                    config=gtypes.GenerateContentConfig(
-                        system_instruction=system_prompt,
-                        temperature=0.85,
-                    ),
-                )
-                return resp.text or ""
+                reply = completion.choices[0].message.content or ""
+                if reply:
+                    add_history(chat_id, "user", formatted_message)
+                    add_history(chat_id, "assistant", reply)
+                    return reply
+            except Exception as e:
+                logger.warning(f"Groq model {groq_model} failed: {e}")
+                continue
 
-            loop = asyncio.get_running_loop()
-            reply = await loop.run_in_executor(None, _gemini_text)
-            if reply:
-                add_history(chat_id, "user", formatted_message)
-                add_history(chat_id, "assistant", reply)
-                return reply
-        except Exception as e:
-            logger.error(f"Gemini fallback error: {e}")
-
-    return "ugh something broke in my brain... check my API keys 😭"
+    return "ugh something broke in my brain... check GROQ_API_KEY 😭"
 
 
 async def send_reply_with_sticker(
@@ -497,8 +431,8 @@ async def run_userbot(start_web: bool = True) -> None:
     if not API_ID or not API_ID.isdigit() or not API_HASH:
         logger.error("Missing or invalid TELEGRAM_API_ID / TELEGRAM_API_HASH in .env")
         return
-    if not GROQ_API_KEY and not GEMINI_API_KEY:
-        logger.error("Missing GROQ_API_KEY and GEMINI_API_KEY in .env (need at least one).")
+    if not GROQ_API_KEY:
+        logger.error("Missing GROQ_API_KEY in .env.")
         return
 
     if start_web:
@@ -681,8 +615,7 @@ async def run_userbot(start_web: bool = True) -> None:
                 f"• Paused / Whitelisted: `{paused_count}` / `{wl_count}`\n"
                 f"• RAM Cached Chats: `{len(chat_histories)}/{MAX_CACHED_CHATS}`\n"
                 f"• Sticker Pack: `{pack}`\n"
-                f"• Primary AI: `Groq (llama-3.3-70b-versatile)`\n"
-                f"• Fallback & Vision: `{'Gemini 2.5 Flash' if gemini_client else 'Disabled'}`"
+                f"• AI Engine: `Groq (openai/gpt-oss-120b + fallbacks)`"
             )
             if chat_id == my_id:
                 await event.edit(txt)
@@ -909,7 +842,6 @@ async def run_userbot(start_web: bool = True) -> None:
             )
 
         # Extract content (text, voice note, photo, or sticker)
-        image_bytes = None
         user_content = text.strip()
 
         if event.voice or event.audio:
@@ -922,13 +854,8 @@ async def run_userbot(start_web: bool = True) -> None:
                     user_content = "[Sent a voice note]"
             except Exception as e:
                 logger.warning(f"Voice download failed: {e}")
-        elif event.photo:
-            try:
-                image_bytes = await event.download_media(bytes)
-                if not user_content:
-                    user_content = "[Sent a photo]"
-            except Exception as e:
-                logger.warning(f"Failed to download photo: {e}")
+        elif event.photo and not user_content:
+            user_content = "[Sent a photo]"
         elif event.sticker and not user_content:
             emoji = ""
             for attr in event.sticker.attributes:
@@ -937,7 +864,7 @@ async def run_userbot(start_web: bool = True) -> None:
                     break
             user_content = f"[Sent a sticker with emoji: {emoji or '✨'}]"
 
-        if not user_content and not image_bytes:
+        if not user_content:
             return
 
         sender_name = getattr(sender, "first_name", None) or "Someone"
@@ -953,7 +880,6 @@ async def run_userbot(start_web: bool = True) -> None:
                 reply = await generate_ai_reply(
                     chat_id=chat_id,
                     formatted_message=formatted,
-                    image_bytes=image_bytes,
                     is_saved_messages=is_saved,
                     use_web_search=wants_search,
                     extra_note=extra_note,
@@ -967,7 +893,6 @@ async def run_userbot(start_web: bool = True) -> None:
             reply = await generate_ai_reply(
                 chat_id=chat_id,
                 formatted_message=formatted,
-                image_bytes=image_bytes,
                 is_saved_messages=is_saved,
                 use_web_search=wants_search,
                 extra_note=extra_note,
