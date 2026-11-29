@@ -70,14 +70,12 @@ Create a `.env` file locally (or set these in **Render → Environment**):
 | `TELEGRAM_API_ID` | Yes | From [my.telegram.org](https://my.telegram.org) |
 | `TELEGRAM_API_HASH` | Yes | From [my.telegram.org](https://my.telegram.org) |
 | `TELEGRAM_STRING_SESSION` | Yes | Telethon `StringSession` (supports comma-separated multiple sessions) |
-| `TELEGRAM_STRING_SESSIONS` | No | Optional extra comma-separated `StringSession` list |
 | `GROQ_API_KEY` | Yes | Groq API key from [console.groq.com](https://console.groq.com) |
 | `MONGO_URI` | No | MongoDB Atlas URI (falls back to local JSON if omitted) |
 | `MONGO_DB_NAME` | No | Database name (default: `yuno_bot`) |
 | `START_IMAGE_URL` | No | Image URL(s) attached to the first DM warning |
 | `TELEGRAM_BOT_TOKEN` | No | Optional Bot API token for the personal-use `/start` notice |
 | `ADMIN_USERNAME` | No | Telegram username for the Contact Admin button (default: `w4simg`) |
-| `PORT` | No | Health-check web server port (default: `8080`) |
 
 ---
 
@@ -98,7 +96,6 @@ python ai_group_manager_bot.py
 1. Push this repository to GitHub.
 2. Create a **New Web Service** on [Render](https://render.com) using the included `Dockerfile` (`CMD ["python", "ai_group_manager_bot.py"]`).
 3. Add your environment variables in **Render → Environment**.
-4. *(Free Tier tip)* Set up a free HTTP monitor (e.g., UptimeRobot) to ping `/` every 5–10 minutes so Render doesn't sleep after 15 minutes of inactivity.
 
 ---
 
