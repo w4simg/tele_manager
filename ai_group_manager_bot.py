@@ -273,7 +273,7 @@ async def generate_ai_reply(
 
         try:
             completion = await groq_client.chat.completions.create(
-                model="llama-3.3-70b-versatile",
+                model="openai/gpt-oss-120b",
                 messages=messages_payload,
                 temperature=0.85,
                 max_tokens=600,
