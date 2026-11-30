@@ -23,7 +23,7 @@ import random
 import re
 import sys
 import time
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from pathlib import Path
 
 import aiohttp
@@ -72,9 +72,12 @@ TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 ADMIN_USERNAME = os.getenv("ADMIN_USERNAME", "w4simg").strip().lstrip("@")
 
 SESSION_FILE = "yuno_userbot"
-MAX_HISTORY = 24       # 12 turns per chat in RAM
-MAX_CACHED_CHATS = 60  # LRU cap per account to stay well under Render 512 MB RAM
-COOLDOWN_SECONDS = 3.0 # Anti-spam cooldown per chat
+MAX_HISTORY = 24            # 12 turns per chat in RAM
+MAX_CACHED_CHATS = 60       # LRU cap per account to stay well under Render 512 MB RAM
+COOLDOWN_SECONDS = 5.0      # Anti-spam cooldown per chat
+GLOBAL_MAX_PER_MIN = 15     # Max automated DM replies/minute per account (anti-ban)
+READ_DELAY_RANGE = (1.5, 3.5)
+WARN_DELAY_RANGE = (2.0, 4.0)
 
 DEFAULT_WARN_TEMPLATE = (
     "excuse me?? 👀 {owner} isn't active right now... and btw, {owner} belongs to ME~ 💕\n"
@@ -126,7 +129,18 @@ class AccountContext:
         self.chat_histories: OrderedDict[str, list[dict]] = OrderedDict()
         self.dm_tracker: dict[int, dict] = {}
         self.last_reply_ts: dict[int, float] = {}
+        self.outgoing_timestamps: deque[float] = deque()
+        self.send_lock = asyncio.Lock()
         self.sticker_cache: dict[str, list] = {}
+
+    def can_send_global(self) -> bool:
+        now = time.monotonic()
+        while self.outgoing_timestamps and now - self.outgoing_timestamps[0] > 60.0:
+            self.outgoing_timestamps.popleft()
+        return len(self.outgoing_timestamps) < GLOBAL_MAX_PER_MIN
+
+    def record_outgoing(self) -> None:
+        self.outgoing_timestamps.append(time.monotonic())
 
     def load_state(self) -> dict:
         default = {
@@ -949,16 +963,30 @@ async def run_single_account(session_str: str | None) -> None:
                 is_whitelisted=(chat_id in ctx.state["whitelisted_chats"]),
             )
             if action == "warn":
+                if not ctx.can_send_global():
+                    return
                 ctx.last_reply_ts[chat_id] = now
+                await asyncio.sleep(random.uniform(*READ_DELAY_RANGE))
+                try:
+                    await client.send_read_acknowledge(chat_id, max_id=event.id)
+                except Exception:
+                    pass
                 warn_text = ctx.get_warn_message()
                 warn_img = get_warn_image_url()
-                if warn_img:
+                async with ctx.send_lock:
                     try:
-                        await client.send_file(chat_id, warn_img, caption=warn_text)
-                        return
-                    except Exception as e:
-                        logger.warning(f"Failed to send warn image ({warn_img}): {e}")
-                await client.send_message(chat_id, warn_text)
+                        async with client.action(chat_id, "typing"):
+                            await asyncio.sleep(random.uniform(*WARN_DELAY_RANGE))
+                    except Exception:
+                        await asyncio.sleep(random.uniform(*WARN_DELAY_RANGE))
+                    ctx.record_outgoing()
+                    if warn_img:
+                        try:
+                            await client.send_file(chat_id, warn_img, caption=warn_text)
+                            return
+                        except Exception as e:
+                            logger.warning(f"Failed to send warn image ({warn_img}): {e}")
+                    await client.send_message(chat_id, warn_text)
                 return
             if action == "silent":
                 return
@@ -1011,7 +1039,20 @@ async def run_single_account(session_str: str | None) -> None:
             re.search(r"\b(news|latest|today|weather|score|price|who is|what happened)\b", user_content, re.I)
         )
 
+        if not is_saved and not ctx.can_send_global():
+            logger.warning(f"[{ctx.owner_display_name}] Global 15/min rate limit reached; skipping reply to avoid ban.")
+            return
+
         ctx.last_reply_ts[chat_id] = now
+
+        # Human-like read delay before marking read & typing
+        if not is_saved:
+            await asyncio.sleep(random.uniform(*READ_DELAY_RANGE))
+            try:
+                await client.send_read_acknowledge(chat_id, max_id=event.id)
+            except Exception:
+                pass
+
         try:
             async with client.action(chat_id, "typing"):
                 reply = await generate_ai_reply(
@@ -1022,7 +1063,12 @@ async def run_single_account(session_str: str | None) -> None:
                     use_web_search=wants_search,
                     extra_note=extra_note,
                 )
-                await asyncio.sleep(min(2.0, max(0.5, len(reply) / 80)))
+                typing_delay = (
+                    0.4
+                    if is_saved
+                    else min(5.0, max(1.5, len(reply) / 28)) + random.uniform(0.3, 1.0)
+                )
+                await asyncio.sleep(typing_delay)
         except ChatWriteForbiddenError:
             logger.warning(f"Cannot write/type in chat {chat_id}")
             return
@@ -1071,7 +1117,12 @@ async def run_single_account(session_str: str | None) -> None:
                     logger.warning(f"Failed to block rude user {chat_id}: {e}")
                 return
 
-        await send_reply_with_sticker(client, ctx, chat_id, cleaned_reply)
+        async with ctx.send_lock:
+            if not is_saved:
+                ctx.record_outgoing()
+            await send_reply_with_sticker(client, ctx, chat_id, cleaned_reply)
+            if not is_saved:
+                await asyncio.sleep(random.uniform(1.0, 1.8))
 
     try:
         await client.run_until_disconnected()
