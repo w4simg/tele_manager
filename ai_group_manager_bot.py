@@ -554,8 +554,79 @@ async def run_personal_notice_bot() -> None:
             except Exception:
                 pass
 
+    async def edit_bot_msg(
+        http: aiohttp.ClientSession,
+        chat_id: int,
+        message_id: int,
+        text: str,
+        reply_markup: dict | None = None,
+        parse_mode: str = "Markdown",
+    ) -> None:
+        payload: dict = {"chat_id": chat_id, "message_id": message_id, "text": text}
+        if parse_mode:
+            payload["parse_mode"] = parse_mode
+        if reply_markup:
+            payload["reply_markup"] = reply_markup
+        try:
+            await http.post(f"{base_url}/editMessageText", json=payload, timeout=10)
+        except Exception as e:
+            logger.warning(f"Bot API editMessageText error: {e}")
+
+    async def answer_cb(http: aiohttp.ClientSession, cb_id: str, text: str = "", alert: bool = False) -> None:
+        try:
+            await http.post(
+                f"{base_url}/answerCallbackQuery",
+                json={"callback_query_id": cb_id, "text": text, "show_alert": alert},
+                timeout=10,
+            )
+        except Exception:
+            pass
+
+    async def promote_target(http: aiohttp.ClientSession, target_id: int) -> None:
+        db.set_user_promoted(target_id, True)
+        await cancel_login_flow(target_id)
+        login_flows[target_id] = {"step": "awaiting_phone"}
+        await send_bot_msg(
+            http,
+            target_id,
+            (
+                "🎉 *You have been promoted!*\n\n"
+                "Send your Telegram phone number with country code (e.g. `+919876543210`) "
+                "to log in and activate your userbot.\n"
+                "_(Send `/cancel` anytime to cancel.)_"
+            ),
+        )
+
+    async def demote_target(http: aiohttp.ClientSession, target_id: int) -> None:
+        await cancel_login_flow(target_id)
+        stop_promoted_userbot(target_id)
+        db.set_user_promoted(target_id, False)
+        await send_bot_msg(http, target_id, "🚫 Your userbot access has been revoked by the owner.")
+
+    def build_admin_panel() -> tuple[str, dict]:
+        users = [u for u in db.list_bot_users() if not is_bot_owner(int(u.get("user_id", 0)))]
+        promoted_cnt = sum(1 for u in users if u.get("promoted"))
+        online_cnt = sum(1 for u in users if u.get("user_id") in active_promoted_tasks)
+        text = (
+            "👑 *Owner Admin Panel*\n\n"
+            f"• Captured Users: `{len(users)}`\n"
+            f"• Promoted: `{promoted_cnt}` | Active Online: `{online_cnt}`\n\n"
+            "Tap a user below to **Promote** or **Demote** them:"
+        )
+        rows = []
+        for u in users[:15]:
+            t_id = int(u["user_id"])
+            label = f"@{u['username']}" if u.get("username") else (u.get("first_name") or str(t_id))
+            if u.get("promoted"):
+                dot = "🟢" if t_id in active_promoted_tasks else "⚪"
+                rows.append([{"text": f"🚫 Demote {label} {dot}", "callback_data": f"adm:demote:{t_id}"}])
+            else:
+                rows.append([{"text": f"✅ Promote {label} ({t_id})", "callback_data": f"adm:promote:{t_id}"}])
+        rows.append([{"text": "🔄 Refresh Panel", "callback_data": "adm:refresh"}])
+        return text, {"inline_keyboard": rows}
+
     offset = 0
-    logger.info(f"Bot API onboarding & /promote responder started (owner_id={OWNER_ID or 'unset'})")
+    logger.info(f"Bot API onboarding & Owner Admin Panel started (owner_id={OWNER_ID or 'unset'})")
     async with aiohttp.ClientSession() as http:
         try:
             async with http.get(f"{base_url}/getUpdates", params={"offset": -1, "timeout": 0}, timeout=10) as resp:
@@ -569,7 +640,7 @@ async def run_personal_notice_bot() -> None:
             try:
                 async with http.get(
                     f"{base_url}/getUpdates",
-                    params={"offset": offset, "timeout": 25, "allowed_updates": '["message"]'},
+                    params={"offset": offset, "timeout": 25, "allowed_updates": '["message","callback_query"]'},
                     timeout=35,
                 ) as resp:
                     if resp.status == 409:
@@ -583,6 +654,37 @@ async def run_personal_notice_bot() -> None:
 
                     for upd in data.get("result", []):
                         offset = upd["update_id"] + 1
+
+                        # ── Inline Button Callbacks (Owner Admin Panel) ───────
+                        cb = upd.get("callback_query")
+                        if cb:
+                            cb_id = cb.get("id", "")
+                            cb_uid = cb.get("from", {}).get("id")
+                            cb_msg = cb.get("message", {})
+                            cb_chat_id = cb_msg.get("chat", {}).get("id")
+                            cb_msg_id = cb_msg.get("message_id")
+                            cb_data = cb.get("data", "")
+
+                            if not cb_uid or not is_bot_owner(cb_uid):
+                                await answer_cb(http, cb_id, "⛔ Owner only!", alert=True)
+                                continue
+
+                            if cb_data.startswith("adm:promote:"):
+                                target_id = int(cb_data.split(":")[-1])
+                                await promote_target(http, target_id)
+                                await answer_cb(http, cb_id, f"✅ Promoted {target_id}")
+                            elif cb_data.startswith("adm:demote:"):
+                                target_id = int(cb_data.split(":")[-1])
+                                await demote_target(http, target_id)
+                                await answer_cb(http, cb_id, f"🚫 Demoted {target_id}")
+                            elif cb_data == "adm:refresh":
+                                await answer_cb(http, cb_id, "🔄 Refreshed")
+
+                            if cb_chat_id and cb_msg_id:
+                                p_text, p_markup = build_admin_panel()
+                                await edit_bot_msg(http, cb_chat_id, cb_msg_id, p_text, reply_markup=p_markup)
+                            continue
+
                         msg = upd.get("message")
                         if not msg:
                             continue
@@ -606,24 +708,8 @@ async def run_personal_notice_bot() -> None:
                                 await send_bot_msg(http, chat_id, "Usage: `/promote <user_id>`")
                                 continue
                             target_id = int(parts[1].strip())
-                            db.set_user_promoted(target_id, True)
-                            await cancel_login_flow(target_id)
-                            login_flows[target_id] = {"step": "awaiting_phone"}
-                            await send_bot_msg(
-                                http,
-                                chat_id,
-                                f"✅ Promoted `{target_id}` and sent them the phone-login prompt.",
-                            )
-                            await send_bot_msg(
-                                http,
-                                target_id,
-                                (
-                                    "🎉 *You have been promoted!*\n\n"
-                                    "Send your Telegram phone number with country code (e.g. `+919876543210`) "
-                                    "to log in and activate your userbot.\n"
-                                    "_(Send `/cancel` anytime to cancel.)_"
-                                ),
-                            )
+                            await promote_target(http, target_id)
+                            await send_bot_msg(http, chat_id, f"✅ Promoted `{target_id}` and sent them the phone-login prompt.")
                             continue
 
                         if is_bot_owner(uid) and text.startswith("/demote"):
@@ -632,26 +718,13 @@ async def run_personal_notice_bot() -> None:
                                 await send_bot_msg(http, chat_id, "Usage: `/demote <user_id>`")
                                 continue
                             target_id = int(parts[1].strip())
-                            await cancel_login_flow(target_id)
-                            stop_promoted_userbot(target_id)
-                            db.set_user_promoted(target_id, False)
+                            await demote_target(http, target_id)
                             await send_bot_msg(http, chat_id, f"🚫 Demoted `{target_id}` and stopped their userbot.")
-                            await send_bot_msg(http, target_id, "🚫 Your userbot access has been revoked by the owner.")
                             continue
 
-                        if is_bot_owner(uid) and text == "/users":
-                            users = db.list_bot_users()
-                            if not users:
-                                await send_bot_msg(http, chat_id, "No users recorded yet.")
-                                continue
-                            lines = ["*👥 Bot Users:*"]
-                            for u in users[:30]:
-                                t_id = u.get("user_id")
-                                uname = f"@{u['username']}" if u.get("username") else u.get("first_name", "User")
-                                role = "⭐ Promoted" if u.get("promoted") else "User"
-                                active = "🟢" if (t_id in active_promoted_tasks) else "⚪"
-                                lines.append(f"• {active} `{t_id}` ({uname}) — {role}")
-                            await send_bot_msg(http, chat_id, "\n".join(lines))
+                        if is_bot_owner(uid) and text in ("/users", "/admin"):
+                            p_text, p_markup = build_admin_panel()
+                            await send_bot_msg(http, chat_id, p_text, reply_markup=p_markup)
                             continue
 
                         # ── /cancel or /logout ────────────────────────────────
@@ -678,22 +751,19 @@ async def run_personal_notice_bot() -> None:
                                     (
                                         f"👤 *New user started the bot:*\n"
                                         f"• Name: `{first_name}` ({uname_txt})\n"
-                                        f"• ID: `{uid}`\n\n"
-                                        f"Run `/promote {uid}` to allow them to connect."
+                                        f"• ID: `{uid}`"
                                     ),
+                                    reply_markup={
+                                        "inline_keyboard": [
+                                            [{"text": f"✅ Promote {first_name}", "callback_data": f"adm:promote:{uid}"}],
+                                            [{"text": "👑 Open Admin Panel", "callback_data": "adm:refresh"}],
+                                        ]
+                                    },
                                 )
 
                             if is_bot_owner(uid):
-                                await send_bot_msg(
-                                    http,
-                                    chat_id,
-                                    (
-                                        "👑 *Owner Panel*\n\n"
-                                        "• `/users` — List all captured & promoted users\n"
-                                        "• `/promote <user_id>` — Allow user to log in\n"
-                                        "• `/demote <user_id>` — Revoke user & stop their userbot"
-                                    ),
-                                )
+                                p_text, p_markup = build_admin_panel()
+                                await send_bot_msg(http, chat_id, p_text, reply_markup=p_markup)
                                 continue
 
                             user_doc = db.get_bot_user(uid)
