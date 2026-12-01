@@ -91,3 +91,94 @@ def save_userbot_config(config: dict[str, Any], account_id: str = "config") -> N
         )
     except Exception as e:
         logger.warning(f"MongoDB save_userbot_config error: {e}")
+
+
+# ─── Bot Users & Promoted Userbot Sessions ────────────────────────────────────
+def record_bot_user(user_id: int, username: str | None, first_name: str | None) -> bool:
+    """Records a user who started the Bot API bot. Returns True if newly seen."""
+    db = get_db()
+    if db is None:
+        return False
+    try:
+        existing = db["bot_users"].find_one({"_id": str(user_id)})
+        db["bot_users"].update_one(
+            {"_id": str(user_id)},
+            {
+                "$set": {
+                    "user_id": user_id,
+                    "username": username or "",
+                    "first_name": first_name or "",
+                },
+                "$setOnInsert": {
+                    "promoted": False,
+                    "string_session": None,
+                },
+            },
+            upsert=True,
+        )
+        return existing is None
+    except Exception as e:
+        logger.warning(f"MongoDB record_bot_user error: {e}")
+        return False
+
+
+def get_bot_user(user_id: int) -> dict[str, Any] | None:
+    db = get_db()
+    if db is None:
+        return None
+    try:
+        return db["bot_users"].find_one({"_id": str(user_id)})
+    except Exception as e:
+        logger.warning(f"MongoDB get_bot_user error: {e}")
+        return None
+
+
+def set_user_promoted(user_id: int, promoted: bool) -> None:
+    db = get_db()
+    if db is None:
+        return
+    try:
+        update: dict[str, Any] = {"$set": {"user_id": user_id, "promoted": promoted}}
+        if not promoted:
+            update["$set"]["string_session"] = None
+        db["bot_users"].update_one({"_id": str(user_id)}, update, upsert=True)
+    except Exception as e:
+        logger.warning(f"MongoDB set_user_promoted error: {e}")
+
+
+def save_user_session(user_id: int, string_session: str | None) -> None:
+    db = get_db()
+    if db is None:
+        return
+    try:
+        db["bot_users"].update_one(
+            {"_id": str(user_id)},
+            {"$set": {"string_session": string_session}},
+            upsert=True,
+        )
+    except Exception as e:
+        logger.warning(f"MongoDB save_user_session error: {e}")
+
+
+def list_bot_users() -> list[dict[str, Any]]:
+    db = get_db()
+    if db is None:
+        return []
+    try:
+        return list(db["bot_users"].find({}))
+    except Exception as e:
+        logger.warning(f"MongoDB list_bot_users error: {e}")
+        return []
+
+
+def get_promoted_sessions() -> list[tuple[int, str]]:
+    """Returns [(user_id, string_session), ...] for all promoted users with active sessions."""
+    db = get_db()
+    if db is None:
+        return []
+    try:
+        rows = db["bot_users"].find({"promoted": True, "string_session": {"$nin": [None, ""]}})
+        return [(int(r["user_id"]), str(r["string_session"])) for r in rows]
+    except Exception as e:
+        logger.warning(f"MongoDB get_promoted_sessions error: {e}")
+        return []

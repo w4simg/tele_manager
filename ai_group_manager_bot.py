@@ -31,7 +31,13 @@ from aiohttp import web
 from dotenv import load_dotenv
 from groq import AsyncGroq
 from telethon import TelegramClient, events
-from telethon.errors import ChatWriteForbiddenError, FloodWaitError
+from telethon.errors import (
+    ChatWriteForbiddenError,
+    FloodWaitError,
+    PhoneCodeExpiredError,
+    PhoneCodeInvalidError,
+    SessionPasswordNeededError,
+)
 from telethon.sessions import StringSession
 from telethon.tl.functions.contacts import BlockRequest, UnblockRequest
 from telethon.tl.functions.messages import GetStickerSetRequest
@@ -71,6 +77,7 @@ GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
 START_IMAGE_URL = os.getenv("START_IMAGE_URL", "").strip()
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 ADMIN_USERNAME = os.getenv("ADMIN_USERNAME", "w4simg").strip().lstrip("@")
+OWNER_ID = os.getenv("OWNER_ID", "").strip()
 
 SESSION_FILE = "yuno_userbot"
 MAX_HISTORY = 24            # 12 turns per chat in RAM
@@ -482,7 +489,26 @@ async def start_webserver() -> None:
         logger.warning(f"Could not start health-check server on port {port}: {e}")
 
 
-# ─── Lightweight Bot API Personal-Use Notice (/start -> Contact Admin) ───────
+# ─── Promoted Userbot Task Registry ───────────────────────────────────────────
+active_promoted_tasks: dict[int, asyncio.Task] = {}
+
+
+def start_promoted_userbot(user_id: int, session_str: str) -> None:
+    stop_promoted_userbot(user_id)
+    active_promoted_tasks[user_id] = asyncio.create_task(
+        _run_resilient(f"Promoted-{user_id}", lambda s=session_str: run_single_account(s))
+    )
+    logger.info(f"Started promoted userbot task for user {user_id}")
+
+
+def stop_promoted_userbot(user_id: int) -> None:
+    task = active_promoted_tasks.pop(user_id, None)
+    if task and not task.done():
+        task.cancel()
+        logger.info(f"Stopped promoted userbot task for user {user_id}")
+
+
+# ─── Bot API Onboarding, Owner /promote & Promoted User Login ─────────────────
 async def run_personal_notice_bot() -> None:
     if not TELEGRAM_BOT_TOKEN:
         return
@@ -491,16 +517,45 @@ async def run_personal_notice_bot() -> None:
     notice_text = (
         "✨ *This bot is for private, personal use only.*\n\n"
         "It is a dedicated AI assistant configured exclusively for its owner.\n"
-        "If you'd like access or want your own setup, please contact the admin below 👇"
+        "If you'd like access, contact the admin below and share your ID: `{uid}` 👇"
     )
-    reply_markup = {
+    contact_markup = {
         "inline_keyboard": [
-            [{"text": f"💬 Contact Admin (@{ADMIN_USERNAME})", "url": f"https://t.me/{ADMIN_USERNAME}"}]
+            [{"text": "💬 Contact Admin", "url": f"https://t.me/{ADMIN_USERNAME}"}]
         ]
     }
+    login_flows: dict[int, dict] = {}
+
+    def is_bot_owner(uid: int) -> bool:
+        return bool(OWNER_ID.isdigit() and uid == int(OWNER_ID))
+
+    async def send_bot_msg(
+        http: aiohttp.ClientSession,
+        chat_id: int,
+        text: str,
+        reply_markup: dict | None = None,
+        parse_mode: str = "Markdown",
+    ) -> None:
+        payload: dict = {"chat_id": chat_id, "text": text}
+        if parse_mode:
+            payload["parse_mode"] = parse_mode
+        if reply_markup:
+            payload["reply_markup"] = reply_markup
+        try:
+            await http.post(f"{base_url}/sendMessage", json=payload, timeout=10)
+        except Exception as e:
+            logger.warning(f"Bot API sendMessage error: {e}")
+
+    async def cancel_login_flow(uid: int) -> None:
+        flow = login_flows.pop(uid, None)
+        if flow and flow.get("client"):
+            try:
+                await flow["client"].disconnect()
+            except Exception:
+                pass
 
     offset = 0
-    logger.info(f"Personal-use Bot API notice responder started (admin=@{ADMIN_USERNAME})")
+    logger.info(f"Bot API onboarding & /promote responder started (owner_id={OWNER_ID or 'unset'})")
     async with aiohttp.ClientSession() as http:
         try:
             async with http.get(f"{base_url}/getUpdates", params={"offset": -1, "timeout": 0}, timeout=10) as resp:
@@ -535,18 +590,241 @@ async def run_personal_notice_bot() -> None:
                         if chat.get("type") != "private":
                             continue
                         chat_id = chat.get("id")
-                        if not chat_id:
+                        from_user = msg.get("from", {})
+                        uid = from_user.get("id")
+                        if not chat_id or not uid:
                             continue
-                        await http.post(
-                            f"{base_url}/sendMessage",
-                            json={
-                                "chat_id": chat_id,
-                                "text": notice_text,
-                                "parse_mode": "Markdown",
-                                "reply_markup": reply_markup,
-                            },
-                            timeout=10,
-                        )
+
+                        text = (msg.get("text") or "").strip()
+                        username = from_user.get("username") or ""
+                        first_name = from_user.get("first_name") or "User"
+
+                        # ── Owner-only commands ───────────────────────────────
+                        if is_bot_owner(uid) and text.startswith("/promote"):
+                            parts = text.split(maxsplit=1)
+                            if len(parts) < 2 or not parts[1].strip().isdigit():
+                                await send_bot_msg(http, chat_id, "Usage: `/promote <user_id>`")
+                                continue
+                            target_id = int(parts[1].strip())
+                            db.set_user_promoted(target_id, True)
+                            await cancel_login_flow(target_id)
+                            login_flows[target_id] = {"step": "awaiting_phone"}
+                            await send_bot_msg(
+                                http,
+                                chat_id,
+                                f"✅ Promoted `{target_id}` and sent them the phone-login prompt.",
+                            )
+                            await send_bot_msg(
+                                http,
+                                target_id,
+                                (
+                                    "🎉 *You have been promoted!*\n\n"
+                                    "Send your Telegram phone number with country code (e.g. `+919876543210`) "
+                                    "to log in and activate your userbot.\n"
+                                    "_(Send `/cancel` anytime to cancel.)_"
+                                ),
+                            )
+                            continue
+
+                        if is_bot_owner(uid) and text.startswith("/demote"):
+                            parts = text.split(maxsplit=1)
+                            if len(parts) < 2 or not parts[1].strip().isdigit():
+                                await send_bot_msg(http, chat_id, "Usage: `/demote <user_id>`")
+                                continue
+                            target_id = int(parts[1].strip())
+                            await cancel_login_flow(target_id)
+                            stop_promoted_userbot(target_id)
+                            db.set_user_promoted(target_id, False)
+                            await send_bot_msg(http, chat_id, f"🚫 Demoted `{target_id}` and stopped their userbot.")
+                            await send_bot_msg(http, target_id, "🚫 Your userbot access has been revoked by the owner.")
+                            continue
+
+                        if is_bot_owner(uid) and text == "/users":
+                            users = db.list_bot_users()
+                            if not users:
+                                await send_bot_msg(http, chat_id, "No users recorded yet.")
+                                continue
+                            lines = ["*👥 Bot Users:*"]
+                            for u in users[:30]:
+                                t_id = u.get("user_id")
+                                uname = f"@{u['username']}" if u.get("username") else u.get("first_name", "User")
+                                role = "⭐ Promoted" if u.get("promoted") else "User"
+                                active = "🟢" if (t_id in active_promoted_tasks) else "⚪"
+                                lines.append(f"• {active} `{t_id}` ({uname}) — {role}")
+                            await send_bot_msg(http, chat_id, "\n".join(lines))
+                            continue
+
+                        # ── /cancel or /logout ────────────────────────────────
+                        if text == "/cancel" and uid in login_flows:
+                            await cancel_login_flow(uid)
+                            await send_bot_msg(http, chat_id, "❌ Login cancelled.")
+                            continue
+
+                        if text == "/logout":
+                            await cancel_login_flow(uid)
+                            stop_promoted_userbot(uid)
+                            db.save_user_session(uid, None)
+                            await send_bot_msg(http, chat_id, "🔌 Logged out and stopped your userbot session.")
+                            continue
+
+                        # ── /start ────────────────────────────────────────────
+                        if text.startswith("/start"):
+                            is_new = db.record_bot_user(uid, username, first_name)
+                            if is_new and OWNER_ID.isdigit() and not is_bot_owner(uid):
+                                uname_txt = f"@{username}" if username else "no username"
+                                await send_bot_msg(
+                                    http,
+                                    int(OWNER_ID),
+                                    (
+                                        f"👤 *New user started the bot:*\n"
+                                        f"• Name: `{first_name}` ({uname_txt})\n"
+                                        f"• ID: `{uid}`\n\n"
+                                        f"Run `/promote {uid}` to allow them to connect."
+                                    ),
+                                )
+
+                            if is_bot_owner(uid):
+                                await send_bot_msg(
+                                    http,
+                                    chat_id,
+                                    (
+                                        "👑 *Owner Panel*\n\n"
+                                        "• `/users` — List all captured & promoted users\n"
+                                        "• `/promote <user_id>` — Allow user to log in\n"
+                                        "• `/demote <user_id>` — Revoke user & stop their userbot"
+                                    ),
+                                )
+                                continue
+
+                            user_doc = db.get_bot_user(uid)
+                            if user_doc and user_doc.get("promoted"):
+                                if user_doc.get("string_session"):
+                                    await send_bot_msg(
+                                        http,
+                                        chat_id,
+                                        (
+                                            "✅ *Your userbot is active!*\n\n"
+                                            "Send `.help` in your **Saved Messages** to manage your userbot.\n"
+                                            "Use `/logout` here anytime to disconnect."
+                                        ),
+                                    )
+                                else:
+                                    await cancel_login_flow(uid)
+                                    login_flows[uid] = {"step": "awaiting_phone"}
+                                    await send_bot_msg(
+                                        http,
+                                        chat_id,
+                                        (
+                                            "🎉 *You are promoted!*\n\n"
+                                            "Send your Telegram phone number with country code (e.g. `+919876543210`) "
+                                            "to log in and start your userbot."
+                                        ),
+                                    )
+                                continue
+
+                            await send_bot_msg(
+                                http,
+                                chat_id,
+                                notice_text.format(uid=uid),
+                                reply_markup=contact_markup,
+                            )
+                            continue
+
+                        # ── Promoted User Login State Machine ─────────────────
+                        flow = login_flows.get(uid)
+                        if flow:
+                            step = flow.get("step")
+                            if step == "awaiting_phone":
+                                phone = text.replace(" ", "")
+                                if not phone.startswith("+") or len(phone) < 8:
+                                    await send_bot_msg(http, chat_id, "❌ Send a valid phone number with country code (e.g. `+919876543210`).")
+                                    continue
+                                login_client = TelegramClient(StringSession(), int(API_ID), API_HASH)
+                                try:
+                                    await login_client.connect()
+                                    sent = await login_client.send_code_request(phone)
+                                    login_flows[uid] = {
+                                        "step": "awaiting_otp",
+                                        "phone": phone,
+                                        "phone_code_hash": sent.phone_code_hash,
+                                        "client": login_client,
+                                    }
+                                    await send_bot_msg(
+                                        http,
+                                        chat_id,
+                                        "📩 OTP sent! Reply with the code (with spaces between digits, e.g. `1 2 3 4 5`).",
+                                    )
+                                except Exception as e:
+                                    await login_client.disconnect()
+                                    await send_bot_msg(http, chat_id, f"❌ Failed to send OTP: `{e}`")
+                                continue
+
+                            if step == "awaiting_otp":
+                                code = text.replace(" ", "").replace("-", "")
+                                login_client: TelegramClient = flow["client"]
+                                try:
+                                    await login_client.sign_in(
+                                        phone=flow["phone"],
+                                        code=code,
+                                        phone_code_hash=flow["phone_code_hash"],
+                                    )
+                                    sess_str = login_client.session.save()
+                                    await login_client.disconnect()
+                                    login_flows.pop(uid, None)
+                                    db.save_user_session(uid, sess_str)
+                                    start_promoted_userbot(uid, sess_str)
+                                    await send_bot_msg(
+                                        http,
+                                        chat_id,
+                                        (
+                                            "✅ *Login successful! Your userbot is now live.*\n\n"
+                                            "Open your **Saved Messages** and send `.help` to see all commands.\n"
+                                            "Use `/logout` here anytime to disconnect."
+                                        ),
+                                    )
+                                except SessionPasswordNeededError:
+                                    flow["step"] = "awaiting_2fa"
+                                    await send_bot_msg(http, chat_id, "🔐 2FA is enabled on your account. Please send your 2FA password:")
+                                except (PhoneCodeInvalidError, PhoneCodeExpiredError) as e:
+                                    await send_bot_msg(http, chat_id, f"❌ Invalid/expired OTP ({e}). Send `/cancel` and try `/start` again.")
+                                except Exception as e:
+                                    await cancel_login_flow(uid)
+                                    await send_bot_msg(http, chat_id, f"❌ Login failed: `{e}`")
+                                continue
+
+                            if step == "awaiting_2fa":
+                                login_client = flow["client"]
+                                try:
+                                    await login_client.sign_in(password=text)
+                                    sess_str = login_client.session.save()
+                                    await login_client.disconnect()
+                                    login_flows.pop(uid, None)
+                                    db.save_user_session(uid, sess_str)
+                                    start_promoted_userbot(uid, sess_str)
+                                    await send_bot_msg(
+                                        http,
+                                        chat_id,
+                                        (
+                                            "✅ *2FA verified & login successful! Your userbot is now live.*\n\n"
+                                            "Open your **Saved Messages** and send `.help` to see all commands.\n"
+                                            "Use `/logout` here anytime to disconnect."
+                                        ),
+                                    )
+                                except Exception as e:
+                                    await cancel_login_flow(uid)
+                                    await send_bot_msg(http, chat_id, f"❌ 2FA login failed: `{e}`")
+                                continue
+
+                        # ── Any other message from non-promoted user ──────────
+                        db.record_bot_user(uid, username, first_name)
+                        user_doc = db.get_bot_user(uid)
+                        if not (user_doc and user_doc.get("promoted")):
+                            await send_bot_msg(
+                                http,
+                                chat_id,
+                                notice_text.format(uid=uid),
+                                reply_markup=contact_markup,
+                            )
             except asyncio.CancelledError:
                 raise
             except Exception as e:
@@ -1217,6 +1495,10 @@ async def run_all_accounts() -> None:
 
     if TELEGRAM_BOT_TOKEN:
         tasks.append(asyncio.create_task(_run_resilient("NoticeBot", run_personal_notice_bot)))
+
+    # Also start any previously promoted users stored in MongoDB
+    for p_uid, p_sess in db.get_promoted_sessions():
+        start_promoted_userbot(p_uid, p_sess)
 
     await asyncio.gather(*tasks)
 
