@@ -625,6 +625,76 @@ async def run_personal_notice_bot() -> None:
         rows.append([{"text": "🔄 Refresh Panel", "callback_data": "adm:refresh"}])
         return text, {"inline_keyboard": rows}
 
+    def build_otp_keypad(digits: str) -> tuple[str, dict]:
+        masked = " ".join(list(digits) + ["•"] * max(0, 5 - len(digits)))
+        text = (
+            "📩 *OTP Sent!*\n"
+            "⚠️ *Do NOT type the code as a chat message* (Telegram blocks codes sent in chat).\n"
+            "Tap the digits below and press *Submit*:\n\n"
+            f"*Code:* `{masked}`"
+        )
+        rows = [
+            [{"text": "1", "callback_data": "otp:1"}, {"text": "2", "callback_data": "otp:2"}, {"text": "3", "callback_data": "otp:3"}],
+            [{"text": "4", "callback_data": "otp:4"}, {"text": "5", "callback_data": "otp:5"}, {"text": "6", "callback_data": "otp:6"}],
+            [{"text": "7", "callback_data": "otp:7"}, {"text": "8", "callback_data": "otp:8"}, {"text": "9", "callback_data": "otp:9"}],
+            [{"text": "⌫", "callback_data": "otp:back"}, {"text": "0", "callback_data": "otp:0"}, {"text": "✅ Submit", "callback_data": "otp:submit"}],
+            [{"text": "❌ Cancel", "callback_data": "otp:cancel"}],
+        ]
+        return text, {"inline_keyboard": rows}
+
+    async def complete_otp_signin(
+        http: aiohttp.ClientSession,
+        uid: int,
+        chat_id: int,
+        code: str,
+        message_id: int | None = None,
+    ) -> None:
+        flow = login_flows.get(uid)
+        if not flow or flow.get("step") != "awaiting_otp":
+            return
+        login_client: TelegramClient = flow["client"]
+        try:
+            await login_client.sign_in(
+                phone=flow["phone"],
+                code=code,
+                phone_code_hash=flow["phone_code_hash"],
+            )
+            sess_str = login_client.session.save()
+            await login_client.disconnect()
+            login_flows.pop(uid, None)
+            db.save_user_session(uid, sess_str)
+            start_promoted_userbot(uid, sess_str)
+            done_text = (
+                "✅ *Login successful! Your userbot is now live.*\n\n"
+                "Open your **Saved Messages** and send `.help` to see all commands.\n"
+                "Use `/logout` here anytime to disconnect."
+            )
+            if message_id:
+                await edit_bot_msg(http, chat_id, message_id, done_text)
+            else:
+                await send_bot_msg(http, chat_id, done_text)
+        except SessionPasswordNeededError:
+            flow["step"] = "awaiting_2fa"
+            msg_2fa = "🔐 2FA is enabled on your account. Please send your 2FA password:"
+            if message_id:
+                await edit_bot_msg(http, chat_id, message_id, msg_2fa)
+            else:
+                await send_bot_msg(http, chat_id, msg_2fa)
+        except (PhoneCodeInvalidError, PhoneCodeExpiredError) as e:
+            await cancel_login_flow(uid)
+            err_msg = f"❌ Invalid/expired OTP ({e}). Send `/start` to try again."
+            if message_id:
+                await edit_bot_msg(http, chat_id, message_id, err_msg)
+            else:
+                await send_bot_msg(http, chat_id, err_msg)
+        except Exception as e:
+            await cancel_login_flow(uid)
+            err_msg = f"❌ Login failed: `{e}`"
+            if message_id:
+                await edit_bot_msg(http, chat_id, message_id, err_msg)
+            else:
+                await send_bot_msg(http, chat_id, err_msg)
+
     offset = 0
     logger.info(f"Bot API onboarding & Owner Admin Panel started (owner_id={OWNER_ID or 'unset'})")
     async with aiohttp.ClientSession() as http:
@@ -655,7 +725,7 @@ async def run_personal_notice_bot() -> None:
                     for upd in data.get("result", []):
                         offset = upd["update_id"] + 1
 
-                        # ── Inline Button Callbacks (Owner Admin Panel) ───────
+                        # ── Inline Button Callbacks ───────────────────────────
                         cb = upd.get("callback_query")
                         if cb:
                             cb_id = cb.get("id", "")
@@ -664,6 +734,41 @@ async def run_personal_notice_bot() -> None:
                             cb_chat_id = cb_msg.get("chat", {}).get("id")
                             cb_msg_id = cb_msg.get("message_id")
                             cb_data = cb.get("data", "")
+
+                            # OTP Keypad callbacks (for promoted users logging in)
+                            if cb_data.startswith("otp:") and cb_uid:
+                                flow = login_flows.get(cb_uid)
+                                if not flow or flow.get("step") != "awaiting_otp":
+                                    await answer_cb(http, cb_id, "Session expired. Send /start.", alert=True)
+                                    continue
+                                action = cb_data.split(":", 1)[1]
+                                if action == "cancel":
+                                    await cancel_login_flow(cb_uid)
+                                    await answer_cb(http, cb_id, "Cancelled")
+                                    if cb_chat_id and cb_msg_id:
+                                        await edit_bot_msg(http, cb_chat_id, cb_msg_id, "❌ Login cancelled.")
+                                    continue
+                                if action == "back":
+                                    flow["otp_digits"] = flow.get("otp_digits", "")[:-1]
+                                    await answer_cb(http, cb_id)
+                                elif action == "submit":
+                                    code = flow.get("otp_digits", "")
+                                    if len(code) < 5:
+                                        await answer_cb(http, cb_id, "Enter all 5 digits first!", alert=True)
+                                        continue
+                                    await answer_cb(http, cb_id, "Signing in...")
+                                    await complete_otp_signin(http, cb_uid, cb_chat_id, code, message_id=cb_msg_id)
+                                    continue
+                                elif action.isdigit():
+                                    cur = flow.get("otp_digits", "")
+                                    if len(cur) < 6:
+                                        flow["otp_digits"] = cur + action
+                                    await answer_cb(http, cb_id)
+
+                                if cb_chat_id and cb_msg_id:
+                                    k_text, k_markup = build_otp_keypad(flow.get("otp_digits", ""))
+                                    await edit_bot_msg(http, cb_chat_id, cb_msg_id, k_text, reply_markup=k_markup)
+                                continue
 
                             if not cb_uid or not is_bot_owner(cb_uid):
                                 await answer_cb(http, cb_id, "⛔ Owner only!", alert=True)
@@ -818,12 +923,10 @@ async def run_personal_notice_bot() -> None:
                                         "phone": phone,
                                         "phone_code_hash": sent.phone_code_hash,
                                         "client": login_client,
+                                        "otp_digits": "",
                                     }
-                                    await send_bot_msg(
-                                        http,
-                                        chat_id,
-                                        "📩 OTP sent! Reply with the code (with spaces between digits, e.g. `1 2 3 4 5`).",
-                                    )
+                                    k_text, k_markup = build_otp_keypad("")
+                                    await send_bot_msg(http, chat_id, k_text, reply_markup=k_markup)
                                 except Exception as e:
                                     await login_client.disconnect()
                                     await send_bot_msg(http, chat_id, f"❌ Failed to send OTP: `{e}`")
@@ -831,35 +934,7 @@ async def run_personal_notice_bot() -> None:
 
                             if step == "awaiting_otp":
                                 code = text.replace(" ", "").replace("-", "")
-                                login_client: TelegramClient = flow["client"]
-                                try:
-                                    await login_client.sign_in(
-                                        phone=flow["phone"],
-                                        code=code,
-                                        phone_code_hash=flow["phone_code_hash"],
-                                    )
-                                    sess_str = login_client.session.save()
-                                    await login_client.disconnect()
-                                    login_flows.pop(uid, None)
-                                    db.save_user_session(uid, sess_str)
-                                    start_promoted_userbot(uid, sess_str)
-                                    await send_bot_msg(
-                                        http,
-                                        chat_id,
-                                        (
-                                            "✅ *Login successful! Your userbot is now live.*\n\n"
-                                            "Open your **Saved Messages** and send `.help` to see all commands.\n"
-                                            "Use `/logout` here anytime to disconnect."
-                                        ),
-                                    )
-                                except SessionPasswordNeededError:
-                                    flow["step"] = "awaiting_2fa"
-                                    await send_bot_msg(http, chat_id, "🔐 2FA is enabled on your account. Please send your 2FA password:")
-                                except (PhoneCodeInvalidError, PhoneCodeExpiredError) as e:
-                                    await send_bot_msg(http, chat_id, f"❌ Invalid/expired OTP ({e}). Send `/cancel` and try `/start` again.")
-                                except Exception as e:
-                                    await cancel_login_flow(uid)
-                                    await send_bot_msg(http, chat_id, f"❌ Login failed: `{e}`")
+                                await complete_otp_signin(http, uid, chat_id, code)
                                 continue
 
                             if step == "awaiting_2fa":
