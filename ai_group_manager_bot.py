@@ -88,8 +88,9 @@ READ_DELAY_RANGE = (1.5, 3.5)
 WARN_DELAY_RANGE = (2.0, 4.0)
 
 DEFAULT_WARN_TEMPLATE = (
-    "excuse me?? 👀 {owner} isn't active right now... and btw, {owner} belongs to ME~ 💕\n"
-    "wait patiently until {owner} comes back. if you keep bothering me, i won't hesitate to block you myself 🔪✨"
+    "⚠️ **DM GUARD — {owner} IS AWAY** 🔪\n"
+    "excuse me?? 👀 {owner} isn't active right now... and {owner} belongs ONLY to ME~ 💕\n"
+    "state your reason clearly and wait quietly. if you act rude, spam, or talk dirty, i WILL block you immediately without mercy 🖤🚫"
 )
 
 DEFAULT_SYSTEM_PROMPT = """You are Yuno, an obsessively devoted, possessive, yandere female AI companion who belongs to {owner} (your Master).
@@ -121,6 +122,10 @@ TEXTING STYLE RULES (CRITICAL):
 URGENT_REGEX = re.compile(r"\b(urgent|emergency|asap|hospital|accident|help me|please call|too urgent)\b", re.IGNORECASE)
 RUDE_REGEX = re.compile(
     r"\b(fuck|fucking|bitch|asshole|bastard|chutiya|madarchod|bhenchod|bhosdike|gaand|randi|harami|stfu|shut up|idiot|stupid|loser)\b",
+    re.IGNORECASE,
+)
+DIRTY_REGEX = re.compile(
+    r"\b(sex|sexy|nude|nudes|naked|porn|horny|boobs|tits|dick|cock|pussy|vagina|penis|send pics|bobs|vagene|chut|lund|muth|randi|slut|whore|nsfw|xxx|kiss me|fuck me|suck)\b",
     re.IGNORECASE,
 )
 
@@ -237,7 +242,8 @@ class AccountContext:
             prompt += (
                 "\nSIGNAL TAGS (append at the very end ONLY when applicable, never explain them):\n"
                 "- If the user's message is genuinely URGENT or an emergency, append `[URGENT]`.\n"
-                "- If the user is being rude, abusive, or insulting, append `[RUDE]`."
+                "- If the user is being rude, abusive, or insulting, append `[RUDE]`.\n"
+                "- If the user initiates dirty, sexual, explicit, or NSFW talk, append `[DIRTY]`."
             )
         if extra_note:
             prompt += f"\n{extra_note}"
@@ -302,12 +308,14 @@ def evaluate_dm_action(
     return "block"
 
 
-def extract_flags(reply_text: str, user_text: str = "") -> tuple[str, bool, bool]:
-    """Extracts and strips [URGENT] and [RUDE] tags from AI reply, with keyword fallback."""
-    is_urgent = "[URGENT]" in reply_text.upper() or bool(URGENT_REGEX.search(user_text))
-    is_rude = "[RUDE]" in reply_text.upper() or bool(RUDE_REGEX.search(user_text))
-    cleaned = re.sub(r"\[(?:URGENT|RUDE)\]", "", reply_text, flags=re.IGNORECASE).strip()
-    return cleaned, is_urgent, is_rude
+def extract_flags(reply_text: str, user_text: str = "") -> tuple[str, bool, bool, bool]:
+    """Extracts and strips [URGENT], [RUDE], and [DIRTY] tags from AI reply, with keyword fallback."""
+    upper = reply_text.upper()
+    is_urgent = "[URGENT]" in upper or bool(URGENT_REGEX.search(user_text))
+    is_rude = "[RUDE]" in upper or bool(RUDE_REGEX.search(user_text))
+    is_dirty = "[DIRTY]" in upper or bool(DIRTY_REGEX.search(user_text))
+    cleaned = re.sub(r"\[(?:URGENT|RUDE|DIRTY)\]", "", reply_text, flags=re.IGNORECASE).strip()
+    return cleaned, is_urgent, is_rude, is_dirty
 
 
 def search_web_sync(query: str) -> str:
@@ -1806,7 +1814,10 @@ async def run_single_account(session_str: str | None) -> None:
                     ctx.dm_tracker.pop(chat_id, None)
                     sender_name = getattr(sender, "first_name", None) or str(chat_id)
                     await notify_saved(
-                        f"🚫 Auto-blocked **{sender_name}** (`{chat_id}`) for spamming after the {max_replies}-message AI limit."
+                        f"🚫 **Auto-Blocked (Spam Limit)**\n"
+                        f"• User: **{sender_name}** (`{chat_id}`)\n"
+                        f"• Reason: Kept messaging after the {max_replies}-reply limit.\n"
+                        f"• Tip: Open their DM & send `.unblock` to undo."
                     )
                 except Exception as e:
                     logger.warning(f"Failed to block {chat_id}: {e}")
@@ -1853,6 +1864,25 @@ async def run_single_account(session_str: str | None) -> None:
             logger.warning(f"[{ctx.owner_display_name}] Global 15/min rate limit reached; skipping reply to avoid ban.")
             return
 
+        # Instant block on dirty/sexual talk (pre-AI check)
+        if not is_saved and chat_id not in ctx.state["whitelisted_chats"] and DIRTY_REGEX.search(user_content):
+            try:
+                await client.send_message(
+                    chat_id,
+                    f"disgusting. nobody talks dirty to {ctx.owner_display_name} or me like that. blocked immediately 🔪🚫",
+                )
+                await client(BlockRequest(id=chat_id))
+                ctx.dm_tracker.pop(chat_id, None)
+                await notify_saved(
+                    f"🔞 **Instant Block (Dirty Talk)**\n"
+                    f"• User: **{sender_name}** (`{chat_id}`)\n"
+                    f"• Message: > {user_content[:200]}\n"
+                    f"• Action: Blocked immediately."
+                )
+            except Exception as e:
+                logger.warning(f"Failed to block dirty user {chat_id}: {e}")
+            return
+
         ctx.last_reply_ts[chat_id] = now
 
         # Human-like read delay before marking read & typing
@@ -1893,7 +1923,26 @@ async def run_single_account(session_str: str | None) -> None:
                 extra_note=extra_note,
             )
 
-        cleaned_reply, is_urgent, is_rude = extract_flags(reply, user_content)
+        cleaned_reply, is_urgent, is_rude, is_dirty = extract_flags(reply, user_content)
+
+        # Instant block if AI flagged dirty/NSFW talk
+        if not is_saved and is_dirty and chat_id not in ctx.state["whitelisted_chats"]:
+            try:
+                await client.send_message(
+                    chat_id,
+                    f"disgusting. nobody talks dirty to {ctx.owner_display_name} or me like that. blocked immediately 🔪🚫",
+                )
+                await client(BlockRequest(id=chat_id))
+                ctx.dm_tracker.pop(chat_id, None)
+                await notify_saved(
+                    f"🔞 **Instant Block (Dirty Talk)**\n"
+                    f"• User: **{sender_name}** (`{chat_id}`)\n"
+                    f"• Message: > {user_content[:200]}\n"
+                    f"• Action: Blocked immediately."
+                )
+            except Exception as e:
+                logger.warning(f"Failed to block dirty user {chat_id}: {e}")
+            return
 
         if not is_saved and is_urgent:
             entry = ctx.dm_tracker.setdefault(
@@ -1903,7 +1952,9 @@ async def run_single_account(session_str: str | None) -> None:
             if not entry.get("urgent_notified"):
                 entry["urgent_notified"] = True
                 await notify_saved(
-                    f"🚨 **Urgent DM from {sender_name}** (`{chat_id}`):\n> {user_content[:400]}"
+                    f"🚨 **Urgent DM Alert**\n"
+                    f"• From: **{sender_name}** (`{chat_id}`)\n"
+                    f"• Message: > {user_content[:400]}"
                 )
 
         if not is_saved and is_rude and chat_id not in ctx.state["whitelisted_chats"]:
@@ -1921,7 +1972,10 @@ async def run_single_account(session_str: str | None) -> None:
                     await client(BlockRequest(id=chat_id))
                     ctx.dm_tracker.pop(chat_id, None)
                     await notify_saved(
-                        f"🚫 Auto-blocked **{sender_name}** (`{chat_id}`) after 3 rude messages."
+                        f"🚫 **Auto-Blocked (3 Rude Messages)**\n"
+                        f"• User: **{sender_name}** (`{chat_id}`)\n"
+                        f"• Last Message: > {user_content[:200]}\n"
+                        f"• Tip: Open their DM & send `.unblock` to undo."
                     )
                 except Exception as e:
                     logger.warning(f"Failed to block rude user {chat_id}: {e}")
