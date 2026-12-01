@@ -42,6 +42,7 @@ from telethon.tl.types import (
     User,
 )
 
+import cloner
 import db
 
 try:
@@ -132,6 +133,7 @@ class AccountContext:
         self.outgoing_timestamps: deque[float] = deque()
         self.send_lock = asyncio.Lock()
         self.sticker_cache: dict[str, list] = {}
+        self.profile_backup: dict | None = None
 
     def can_send_global(self) -> bool:
         now = time.monotonic()
@@ -789,6 +791,8 @@ async def run_single_account(session_str: str | None) -> None:
                 "• `.ask <query>` — Live DuckDuckGo search + AI answer\n"
                 "• `.tr [lang]` — Translate replied message\n"
                 "• `.setpack` — Reply to a sticker to learn its pack\n"
+                "• `.clone [@user|id|link]` — Clone a profile (or reply to user)\n"
+                "• `.unclone` — Restore your original profile\n"
                 "• `.save` — Save replied media to Saved Messages\n"
                 "• `.info` / `.del` / `.clear` / `.status`\n\n"
                 "💬 *Message yourself in Saved Messages anytime to chat with Yuno!*"
@@ -901,8 +905,38 @@ async def run_single_account(session_str: str | None) -> None:
             pass
         await send_reply_with_sticker(client, ctx, event.chat_id, reply)
 
+    @client.on(events.NewMessage(outgoing=True, pattern=r"^\.clone(?:\s+(.*))?$"))
+    async def clone_handler(event):
+        arg = (event.pattern_match.group(1) or "").strip()
+        reply_msg = await event.get_reply_message()
+        target_ref = arg or (reply_msg.sender_id if reply_msg else None)
+        if not target_ref:
+            await clean_command_msg(event)
+            await notify_saved("Usage: `.clone <@username | id | t.me/link>` or reply to a user with `.clone`.")
+            return
+        await clean_command_msg(event)
+        try:
+            if ctx.profile_backup is None:
+                ctx.profile_backup = await cloner.backup_own_profile(client)
+            cloned_name = await cloner.clone_profile(client, target_ref)
+            ctx.owner_display_name = cloned_name
+            await notify_saved(f"✅ Cloned profile from `{target_ref}` (now `{cloned_name}`). Use `.unclone` to restore.")
+        except Exception as e:
+            await notify_saved(f"❌ Clone failed: `{e}`")
+
+    @client.on(events.NewMessage(outgoing=True, pattern=r"^\.unclone$"))
+    async def unclone_handler(event):
+        await clean_command_msg(event)
+        try:
+            restored_name = await cloner.unclone_profile(client, ctx.profile_backup)
+            ctx.profile_backup = None
+            ctx.owner_display_name = restored_name
+            await notify_saved(f"✅ Profile restored (`{restored_name}`).")
+        except Exception as e:
+            await notify_saved(f"❌ Unclone failed: `{e}`")
+
     COMMAND_REGEX = re.compile(
-        r"^\.(stop|start|resume|stopall|startall|status|clear|setpack|warnon|warnoff|setwarn|setlimit|whitelist|unwhitelist|unblock|recap|afk|unafk|persona|tr|save|del|info|id|ask|help)\b",
+        r"^\.(stop|start|resume|stopall|startall|status|clear|setpack|warnon|warnoff|setwarn|setlimit|whitelist|unwhitelist|unblock|recap|afk|unafk|persona|tr|save|del|info|id|ask|clone|unclone|help)\b",
         re.IGNORECASE,
     )
 

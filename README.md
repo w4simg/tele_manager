@@ -55,6 +55,8 @@ Send any command in a DM or **Saved Messages** (outgoing commands in DMs are aut
 | `.ask <query>` | Search the web via DuckDuckGo and reply with AI |
 | `.tr [lang]` | Translate the replied message |
 | `.setpack` | Reply to a sticker (or send one in Saved Messages) to learn its pack |
+| `.clone [@user\|id\|link]` | Clone a user's name, bio, and profile photo (or reply to user) |
+| `.unclone` | Delete cloned photo and restore your original profile |
 | `.save` | Save replied media to Saved Messages |
 | `.info` / `.id` | Show user/chat ID and details |
 | `.del` / `.clear` / `.status` / `.help` | Delete replied message, clear RAM history, view status, or list commands |
