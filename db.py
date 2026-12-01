@@ -81,6 +81,7 @@ def save_userbot_config(config: dict[str, Any], account_id: str = "config") -> N
             "custom_persona": config.get("custom_persona"),
             "warn_enabled": bool(config.get("warn_enabled", True)),
             "warn_message": config.get("warn_message"),
+            "warn_image_url": config.get("warn_image_url"),
             "max_ai_replies": int(config.get("max_ai_replies", 5)),
             "afk_reason": config.get("afk_reason"),
         }

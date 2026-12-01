@@ -160,6 +160,7 @@ class AccountContext:
             "custom_persona": None,
             "warn_enabled": True,
             "warn_message": None,
+            "warn_image_url": None,
             "max_ai_replies": 5,
             "afk_reason": None,
         }
@@ -213,6 +214,13 @@ class AccountContext:
         if custom:
             return custom.replace("{owner}", self.owner_display_name)
         return DEFAULT_WARN_TEMPLATE.format(owner=self.owner_display_name)
+
+    def get_warn_image_url(self) -> str | None:
+        raw = self.state.get("warn_image_url") or START_IMAGE_URL
+        if not raw:
+            return None
+        urls = [u.strip() for u in str(raw).split(",") if u.strip()]
+        return random.choice(urls) if urls else None
 
     def build_system_prompt(self, is_saved_messages: bool = False, extra_note: str = "") -> str:
         prompt = self.state.get("custom_persona") or DEFAULT_SYSTEM_PROMPT.format(
@@ -491,6 +499,7 @@ async def start_webserver() -> None:
 
 # ─── Promoted Userbot Task Registry ───────────────────────────────────────────
 active_promoted_tasks: dict[int, asyncio.Task] = {}
+active_contexts: dict[str, AccountContext] = {}
 
 
 def start_promoted_userbot(user_id: int, session_str: str) -> None:
@@ -603,27 +612,112 @@ async def run_personal_notice_bot() -> None:
         db.set_user_promoted(target_id, False)
         await send_bot_msg(http, target_id, "🚫 Your userbot access has been revoked by the owner.")
 
-    def build_admin_panel() -> tuple[str, dict]:
+    admin_mode: dict[int, str] = {}
+    user_mode: dict[int, str] = {}
+
+    def build_admin_home() -> tuple[str, dict]:
         users = [u for u in db.list_bot_users() if not is_bot_owner(int(u.get("user_id", 0)))]
         promoted_cnt = sum(1 for u in users if u.get("promoted"))
         online_cnt = sum(1 for u in users if u.get("user_id") in active_promoted_tasks)
         text = (
-            "👑 *Owner Admin Panel*\n\n"
-            f"• Captured Users: `{len(users)}`\n"
-            f"• Promoted: `{promoted_cnt}` | Active Online: `{online_cnt}`\n\n"
-            "Tap a user below to **Promote** or **Demote** them:"
+            "👑 *Owner Admin Dashboard*\n\n"
+            f"• Total Users: `{len(users)}`\n"
+            f"• Promoted: `{promoted_cnt}` | Online: `{online_cnt}` 🟢\n"
+            f"• Offline/Pending: `{max(0, promoted_cnt - online_cnt)}` ⚪\n\n"
+            "Choose an action below:"
         )
+        markup = {
+            "inline_keyboard": [
+                [{"text": f"👥 Manage Users ({len(users)})", "callback_data": "adm:list:0"}],
+                [
+                    {"text": "📢 Broadcast", "callback_data": "adm:broadcast"},
+                    {"text": "🔍 Lookup User", "callback_data": "adm:lookup"},
+                ],
+                [{"text": "🔄 Refresh", "callback_data": "adm:home"}],
+            ]
+        }
+        return text, markup
+
+    def build_admin_users_page(page: int = 0) -> tuple[str, dict]:
+        users = [u for u in db.list_bot_users() if not is_bot_owner(int(u.get("user_id", 0)))]
+        per_page = 6
+        total_pages = max(1, (len(users) + per_page - 1) // per_page)
+        page = max(0, min(page, total_pages - 1))
+        chunk = users[page * per_page : (page + 1) * per_page]
+
+        text = f"👥 *Manage Users* (Page `{page + 1}/{total_pages}`)\nTap a user to manage:"
         rows = []
-        for u in users[:15]:
+        for u in chunk:
             t_id = int(u["user_id"])
             label = f"@{u['username']}" if u.get("username") else (u.get("first_name") or str(t_id))
-            if u.get("promoted"):
-                dot = "🟢" if t_id in active_promoted_tasks else "⚪"
-                rows.append([{"text": f"🚫 Demote {label} {dot}", "callback_data": f"adm:demote:{t_id}"}])
-            else:
-                rows.append([{"text": f"✅ Promote {label} ({t_id})", "callback_data": f"adm:promote:{t_id}"}])
-        rows.append([{"text": "🔄 Refresh Panel", "callback_data": "adm:refresh"}])
+            badge = ("🟢" if t_id in active_promoted_tasks else "⭐") if u.get("promoted") else "👤"
+            rows.append([{"text": f"{badge} {label} ({t_id})", "callback_data": f"adm:user:{t_id}:{page}"}])
+
+        nav = []
+        if page > 0:
+            nav.append({"text": "⬅️ Prev", "callback_data": f"adm:list:{page - 1}"})
+        if page + 1 < total_pages:
+            nav.append({"text": "Next ➡️", "callback_data": f"adm:list:{page + 1}"})
+        if nav:
+            rows.append(nav)
+        rows.append([{"text": "🏠 Dashboard", "callback_data": "adm:home"}])
         return text, {"inline_keyboard": rows}
+
+    def build_user_detail_card(target_id: int, page: int = 0) -> tuple[str, dict]:
+        u = db.get_bot_user(target_id) or {"user_id": target_id, "first_name": "Unknown", "username": "", "promoted": False}
+        uname = f"@{u['username']}" if u.get("username") else "none"
+        promoted = bool(u.get("promoted"))
+        has_sess = bool(u.get("string_session"))
+        online = target_id in active_promoted_tasks
+        text = (
+            "🪪 *User Details*\n\n"
+            f"• Name: `{u.get('first_name') or 'Unknown'}`\n"
+            f"• Username: `{uname}`\n"
+            f"• ID: `{target_id}`\n"
+            f"• Promoted: `{'Yes ⭐' if promoted else 'No'}`\n"
+            f"• Userbot: `{'Online 🟢' if online else ('Logged In ⚪' if has_sess else 'Not Logged In')}`"
+        )
+        rows = []
+        if promoted:
+            rows.append([{"text": "🚫 Demote User", "callback_data": f"adm:demote:{target_id}:{page}"}])
+            if has_sess:
+                rows.append([{"text": "🔌 Force Logout", "callback_data": f"adm:forcelogout:{target_id}:{page}"}])
+        else:
+            rows.append([{"text": "✅ Promote User", "callback_data": f"adm:promote:{target_id}:{page}"}])
+        rows.append([{"text": "⬅️ Back to Users", "callback_data": f"adm:list:{page}"}])
+        return text, {"inline_keyboard": rows}
+
+    def build_user_dashboard(uid: int, first_name: str, is_active: bool) -> tuple[str, dict]:
+        cfg = db.load_userbot_config({"warn_image_url": None}, account_id=str(uid))
+        img_status = "Custom ✅" if cfg.get("warn_image_url") else "Default"
+        status_str = "Online 🟢" if is_active else "Ready ⚪"
+        text = (
+            f"🌸 *Welcome back, {first_name}!*\n\n"
+            f"• Status: **{status_str}**\n"
+            f"• Warning Image: `{img_status}`\n\n"
+            "Manage your personal userbot below:"
+        )
+        markup = {
+            "inline_keyboard": [
+                [{"text": "📖 Commands Guide", "callback_data": "usr:cmds"}],
+                [{"text": "🖼️ Set Warning Image", "callback_data": "usr:setimg"}],
+                [{"text": "🔌 Logout / Disconnect", "callback_data": "usr:logout_ask"}],
+            ]
+        }
+        return text, markup
+
+    def build_user_onboarding(first_name: str) -> tuple[str, dict]:
+        text = (
+            f"🎉 *Welcome {first_name}! You are promoted.*\n\n"
+            "Choose how you want to connect your Telegram account:"
+        )
+        markup = {
+            "inline_keyboard": [
+                [{"text": "📱 Connect via Phone + OTP", "callback_data": "usr:connect_phone"}],
+                [{"text": "🔑 Paste StringSession", "callback_data": "usr:connect_session"}],
+            ]
+        }
+        return text, markup
 
     def build_otp_keypad(digits: str) -> tuple[str, dict]:
         masked = " ".join(list(digits) + ["•"] * max(0, 5 - len(digits)))
@@ -770,24 +864,185 @@ async def run_personal_notice_bot() -> None:
                                     await edit_bot_msg(http, cb_chat_id, cb_msg_id, k_text, reply_markup=k_markup)
                                 continue
 
+                            # ── User Dashboard & Onboarding Callbacks ─────────
+                            if cb_data.startswith("usr:") and cb_uid:
+                                u_doc = db.get_bot_user(cb_uid)
+                                if not (u_doc and u_doc.get("promoted")) and cb_data != "usr:check":
+                                    await answer_cb(http, cb_id, "⛔ Access not granted yet.", alert=True)
+                                    continue
+
+                                cb_fname = cb.get("from", {}).get("first_name") or "User"
+                                if cb_data == "usr:check":
+                                    if u_doc and u_doc.get("promoted"):
+                                        await answer_cb(http, cb_id, "🎉 Access granted!")
+                                        o_text, o_markup = build_user_onboarding(cb_fname)
+                                        if cb_chat_id and cb_msg_id:
+                                            await edit_bot_msg(http, cb_chat_id, cb_msg_id, o_text, reply_markup=o_markup)
+                                    else:
+                                        await answer_cb(http, cb_id, "Still pending admin approval.", alert=True)
+                                elif cb_data == "usr:connect_phone":
+                                    await cancel_login_flow(cb_uid)
+                                    login_flows[cb_uid] = {"step": "awaiting_phone"}
+                                    await answer_cb(http, cb_id)
+                                    if cb_chat_id and cb_msg_id:
+                                        await edit_bot_msg(
+                                            http,
+                                            cb_chat_id,
+                                            cb_msg_id,
+                                            "📱 Send your Telegram phone number with country code (e.g. `+919876543210`).\n_(Send `/cancel` anytime to cancel.)_",
+                                        )
+                                elif cb_data == "usr:connect_session":
+                                    await cancel_login_flow(cb_uid)
+                                    login_flows[cb_uid] = {"step": "awaiting_session"}
+                                    await answer_cb(http, cb_id)
+                                    if cb_chat_id and cb_msg_id:
+                                        await edit_bot_msg(
+                                            http,
+                                            cb_chat_id,
+                                            cb_msg_id,
+                                            "🔑 Paste your Telethon `StringSession` now:\n_(Send `/cancel` anytime to cancel.)_",
+                                        )
+                                elif cb_data == "usr:cmds":
+                                    await answer_cb(http, cb_id)
+                                    cmds_txt = (
+                                        "📖 *Userbot Commands (use in your DMs / Saved Messages):*\n\n"
+                                        "• `.stop` / `.start` — Pause or resume in a DM\n"
+                                        "• `.stopall` / `.startall` — Pause or resume everywhere\n"
+                                        "• `.setwarn <text|reset>` — Custom yandere warning\n"
+                                        "• `.setimg <url|reset>` — Custom warning image URL\n"
+                                        "• `.setlimit <n>` — AI reply limit before silence\n"
+                                        "• `.whitelist` / `.unblock` / `.recap`\n"
+                                        "• `.clone` / `.unclone` / `.afk` / `.tr` / `.save`\n"
+                                        "• `.help` — Full list in Saved Messages"
+                                    )
+                                    if cb_chat_id and cb_msg_id:
+                                        await edit_bot_msg(
+                                            http,
+                                            cb_chat_id,
+                                            cb_msg_id,
+                                            cmds_txt,
+                                            reply_markup={"inline_keyboard": [[{"text": "⬅️ Back", "callback_data": "usr:home"}]]},
+                                        )
+                                elif cb_data == "usr:setimg":
+                                    user_mode[cb_uid] = "awaiting_img_url"
+                                    await answer_cb(http, cb_id)
+                                    if cb_chat_id and cb_msg_id:
+                                        await edit_bot_msg(
+                                            http,
+                                            cb_chat_id,
+                                            cb_msg_id,
+                                            "🖼️ Send the **image URL** you want to use as your custom warning/start image (or type `reset` to restore default):",
+                                            reply_markup={"inline_keyboard": [[{"text": "⬅️ Cancel", "callback_data": "usr:home"}]]},
+                                        )
+                                elif cb_data == "usr:logout_ask":
+                                    await answer_cb(http, cb_id)
+                                    if cb_chat_id and cb_msg_id:
+                                        await edit_bot_msg(
+                                            http,
+                                            cb_chat_id,
+                                            cb_msg_id,
+                                            "⚠️ Are you sure you want to **disconnect** your userbot?",
+                                            reply_markup={
+                                                "inline_keyboard": [
+                                                    [
+                                                        {"text": "✅ Confirm Logout", "callback_data": "usr:logout_yes"},
+                                                        {"text": "❌ Cancel", "callback_data": "usr:home"},
+                                                    ]
+                                                ]
+                                            },
+                                        )
+                                elif cb_data == "usr:logout_yes":
+                                    await cancel_login_flow(cb_uid)
+                                    stop_promoted_userbot(cb_uid)
+                                    db.save_user_session(cb_uid, None)
+                                    await answer_cb(http, cb_id, "🔌 Logged out")
+                                    if cb_chat_id and cb_msg_id:
+                                        o_text, o_markup = build_user_onboarding(cb_fname)
+                                        await edit_bot_msg(http, cb_chat_id, cb_msg_id, o_text, reply_markup=o_markup)
+                                elif cb_data == "usr:home":
+                                    user_mode.pop(cb_uid, None)
+                                    await answer_cb(http, cb_id)
+                                    if cb_chat_id and cb_msg_id:
+                                        d_text, d_markup = build_user_dashboard(cb_uid, cb_fname, cb_uid in active_promoted_tasks)
+                                        await edit_bot_msg(http, cb_chat_id, cb_msg_id, d_text, reply_markup=d_markup)
+                                continue
+
                             if not cb_uid or not is_bot_owner(cb_uid):
                                 await answer_cb(http, cb_id, "⛔ Owner only!", alert=True)
                                 continue
 
-                            if cb_data.startswith("adm:promote:"):
-                                target_id = int(cb_data.split(":")[-1])
+                            # ── Owner Admin Panel Callbacks ───────────────────
+                            if cb_data == "adm:home":
+                                admin_mode.pop(cb_uid, None)
+                                await answer_cb(http, cb_id)
+                                if cb_chat_id and cb_msg_id:
+                                    h_text, h_markup = build_admin_home()
+                                    await edit_bot_msg(http, cb_chat_id, cb_msg_id, h_text, reply_markup=h_markup)
+                            elif cb_data.startswith("adm:list:"):
+                                page = int(cb_data.split(":")[-1])
+                                await answer_cb(http, cb_id)
+                                if cb_chat_id and cb_msg_id:
+                                    l_text, l_markup = build_admin_users_page(page)
+                                    await edit_bot_msg(http, cb_chat_id, cb_msg_id, l_text, reply_markup=l_markup)
+                            elif cb_data.startswith("adm:user:"):
+                                parts = cb_data.split(":")
+                                target_id, page = int(parts[2]), int(parts[3])
+                                await answer_cb(http, cb_id)
+                                if cb_chat_id and cb_msg_id:
+                                    u_text, u_markup = build_user_detail_card(target_id, page)
+                                    await edit_bot_msg(http, cb_chat_id, cb_msg_id, u_text, reply_markup=u_markup)
+                            elif cb_data.startswith("adm:promote:"):
+                                parts = cb_data.split(":")
+                                target_id = int(parts[2])
+                                page = int(parts[3]) if len(parts) > 3 else 0
                                 await promote_target(http, target_id)
                                 await answer_cb(http, cb_id, f"✅ Promoted {target_id}")
+                                if cb_chat_id and cb_msg_id:
+                                    u_text, u_markup = build_user_detail_card(target_id, page)
+                                    await edit_bot_msg(http, cb_chat_id, cb_msg_id, u_text, reply_markup=u_markup)
                             elif cb_data.startswith("adm:demote:"):
-                                target_id = int(cb_data.split(":")[-1])
+                                parts = cb_data.split(":")
+                                target_id = int(parts[2])
+                                page = int(parts[3]) if len(parts) > 3 else 0
                                 await demote_target(http, target_id)
                                 await answer_cb(http, cb_id, f"🚫 Demoted {target_id}")
-                            elif cb_data == "adm:refresh":
-                                await answer_cb(http, cb_id, "🔄 Refreshed")
-
-                            if cb_chat_id and cb_msg_id:
-                                p_text, p_markup = build_admin_panel()
-                                await edit_bot_msg(http, cb_chat_id, cb_msg_id, p_text, reply_markup=p_markup)
+                                if cb_chat_id and cb_msg_id:
+                                    u_text, u_markup = build_user_detail_card(target_id, page)
+                                    await edit_bot_msg(http, cb_chat_id, cb_msg_id, u_text, reply_markup=u_markup)
+                            elif cb_data.startswith("adm:forcelogout:"):
+                                parts = cb_data.split(":")
+                                target_id = int(parts[2])
+                                page = int(parts[3]) if len(parts) > 3 else 0
+                                await cancel_login_flow(target_id)
+                                stop_promoted_userbot(target_id)
+                                db.save_user_session(target_id, None)
+                                await send_bot_msg(http, target_id, "🔌 Your userbot was disconnected by the owner.")
+                                await answer_cb(http, cb_id, f"🔌 Logged out {target_id}")
+                                if cb_chat_id and cb_msg_id:
+                                    u_text, u_markup = build_user_detail_card(target_id, page)
+                                    await edit_bot_msg(http, cb_chat_id, cb_msg_id, u_text, reply_markup=u_markup)
+                            elif cb_data == "adm:broadcast":
+                                admin_mode[cb_uid] = "broadcast"
+                                await answer_cb(http, cb_id)
+                                if cb_chat_id and cb_msg_id:
+                                    await edit_bot_msg(
+                                        http,
+                                        cb_chat_id,
+                                        cb_msg_id,
+                                        "📢 Send the **broadcast message** you want to deliver to all users:",
+                                        reply_markup={"inline_keyboard": [[{"text": "❌ Cancel", "callback_data": "adm:home"}]]},
+                                    )
+                            elif cb_data == "adm:lookup":
+                                admin_mode[cb_uid] = "lookup"
+                                await answer_cb(http, cb_id)
+                                if cb_chat_id and cb_msg_id:
+                                    await edit_bot_msg(
+                                        http,
+                                        cb_chat_id,
+                                        cb_msg_id,
+                                        "🔍 Send a **User ID** or **@username** to look up:",
+                                        reply_markup={"inline_keyboard": [[{"text": "❌ Cancel", "callback_data": "adm:home"}]]},
+                                    )
                             continue
 
                         msg = upd.get("message")
@@ -828,9 +1083,37 @@ async def run_personal_notice_bot() -> None:
                             continue
 
                         if is_bot_owner(uid) and text in ("/users", "/admin"):
-                            p_text, p_markup = build_admin_panel()
-                            await send_bot_msg(http, chat_id, p_text, reply_markup=p_markup)
+                            h_text, h_markup = build_admin_home()
+                            await send_bot_msg(http, chat_id, h_text, reply_markup=h_markup)
                             continue
+
+                        # Owner modal input (Broadcast / Lookup)
+                        if is_bot_owner(uid) and uid in admin_mode and not text.startswith("/"):
+                            mode = admin_mode.pop(uid)
+                            if mode == "broadcast":
+                                all_users = [u for u in db.list_bot_users() if not is_bot_owner(int(u.get("user_id", 0)))]
+                                sent_cnt = 0
+                                for u in all_users:
+                                    try:
+                                        await send_bot_msg(http, int(u["user_id"]), f"📢 *Announcement:*\n\n{text}")
+                                        sent_cnt += 1
+                                    except Exception:
+                                        pass
+                                await send_bot_msg(http, chat_id, f"✅ Broadcast delivered to `{sent_cnt}/{len(all_users)}` users.")
+                                continue
+                            if mode == "lookup":
+                                q = text.strip().lstrip("@").lower()
+                                found = None
+                                for u in db.list_bot_users():
+                                    if str(u.get("user_id")) == q or (u.get("username") or "").lower() == q:
+                                        found = int(u["user_id"])
+                                        break
+                                if found:
+                                    u_text, u_markup = build_user_detail_card(found, 0)
+                                    await send_bot_msg(http, chat_id, u_text, reply_markup=u_markup)
+                                else:
+                                    await send_bot_msg(http, chat_id, f"❌ No captured user matching `{text}`.")
+                                continue
 
                         # ── /cancel or /logout ────────────────────────────────
                         if text == "/cancel" and uid in login_flows:
@@ -860,48 +1143,74 @@ async def run_personal_notice_bot() -> None:
                                     ),
                                     reply_markup={
                                         "inline_keyboard": [
-                                            [{"text": f"✅ Promote {first_name}", "callback_data": f"adm:promote:{uid}"}],
-                                            [{"text": "👑 Open Admin Panel", "callback_data": "adm:refresh"}],
+                                            [{"text": f"✅ Promote {first_name}", "callback_data": f"adm:promote:{uid}:0"}],
+                                            [{"text": "👑 Open Admin Dashboard", "callback_data": "adm:home"}],
                                         ]
                                     },
                                 )
 
                             if is_bot_owner(uid):
-                                p_text, p_markup = build_admin_panel()
-                                await send_bot_msg(http, chat_id, p_text, reply_markup=p_markup)
+                                h_text, h_markup = build_admin_home()
+                                await send_bot_msg(http, chat_id, h_text, reply_markup=h_markup)
                                 continue
 
                             user_doc = db.get_bot_user(uid)
                             if user_doc and user_doc.get("promoted"):
                                 if user_doc.get("string_session"):
-                                    await send_bot_msg(
-                                        http,
-                                        chat_id,
-                                        (
-                                            "✅ *Your userbot is active!*\n\n"
-                                            "Send `.help` in your **Saved Messages** to manage your userbot.\n"
-                                            "Use `/logout` here anytime to disconnect."
-                                        ),
-                                    )
+                                    d_text, d_markup = build_user_dashboard(uid, first_name, uid in active_promoted_tasks)
+                                    await send_bot_msg(http, chat_id, d_text, reply_markup=d_markup)
                                 else:
-                                    await cancel_login_flow(uid)
-                                    login_flows[uid] = {"step": "awaiting_phone"}
-                                    await send_bot_msg(
-                                        http,
-                                        chat_id,
-                                        (
-                                            "🎉 *You are promoted!*\n\n"
-                                            "Send your Telegram phone number with country code (e.g. `+919876543210`) "
-                                            "to log in and start your userbot."
-                                        ),
-                                    )
+                                    o_text, o_markup = build_user_onboarding(first_name)
+                                    await send_bot_msg(http, chat_id, o_text, reply_markup=o_markup)
                                 continue
 
+                            non_promoted_markup = {
+                                "inline_keyboard": [
+                                    [{"text": "💬 Contact Admin", "url": f"https://t.me/{ADMIN_USERNAME}"}],
+                                    [{"text": "🔄 Check Access Status", "callback_data": "usr:check"}],
+                                ]
+                            }
                             await send_bot_msg(
                                 http,
                                 chat_id,
                                 notice_text.format(uid=uid),
-                                reply_markup=contact_markup,
+                                reply_markup=non_promoted_markup,
+                            )
+                            continue
+
+                        # User custom warning image input
+                        if user_mode.get(uid) == "awaiting_img_url" and not text.startswith("/"):
+                            user_mode.pop(uid, None)
+                            val = text.strip()
+                            new_url = None if val.lower() == "reset" else val
+                            if new_url and not new_url.startswith(("http://", "https://")):
+                                await send_bot_msg(http, chat_id, "❌ Invalid URL. Send an `http://` or `https://` image link (or `reset`).")
+                                continue
+                            cfg = db.load_userbot_config(
+                                {
+                                    "global_paused": False,
+                                    "paused_chats": [],
+                                    "whitelisted_chats": [],
+                                    "sticker_pack": None,
+                                    "custom_persona": None,
+                                    "warn_enabled": True,
+                                    "warn_message": None,
+                                    "warn_image_url": None,
+                                    "max_ai_replies": 5,
+                                    "afk_reason": None,
+                                },
+                                account_id=str(uid),
+                            )
+                            cfg["warn_image_url"] = new_url
+                            db.save_userbot_config(cfg, account_id=str(uid))
+                            if str(uid) in active_contexts:
+                                active_contexts[str(uid)].state["warn_image_url"] = new_url
+                            msg_txt = "🔄 Reset your warning image to default." if new_url is None else f"🖼️ Saved your custom warning image!\n`{new_url}`"
+                            await send_bot_msg(
+                                http,
+                                chat_id,
+                                msg_txt,
+                                reply_markup={"inline_keyboard": [[{"text": "⬅️ Back to Dashboard", "callback_data": "usr:home"}]]},
                             )
                             continue
 
@@ -935,6 +1244,31 @@ async def run_personal_notice_bot() -> None:
                             if step == "awaiting_otp":
                                 code = text.replace(" ", "").replace("-", "")
                                 await complete_otp_signin(http, uid, chat_id, code)
+                                continue
+
+                            if step == "awaiting_session":
+                                sess_str = text.strip()
+                                if len(sess_str) < 50:
+                                    await send_bot_msg(http, chat_id, "❌ That doesn't look like a valid Telethon `StringSession`. Try again or send `/cancel`.")
+                                    continue
+                                test_client = TelegramClient(StringSession(sess_str), int(API_ID), API_HASH)
+                                try:
+                                    await test_client.connect()
+                                    if not await test_client.is_user_authorized():
+                                        await test_client.disconnect()
+                                        await send_bot_msg(http, chat_id, "❌ Session is not authorized/valid.")
+                                        continue
+                                    await test_client.disconnect()
+                                    login_flows.pop(uid, None)
+                                    db.save_user_session(uid, sess_str)
+                                    start_promoted_userbot(uid, sess_str)
+                                    await send_bot_msg(
+                                        http,
+                                        chat_id,
+                                        "✅ *StringSession connected! Your userbot is now live.*",
+                                    )
+                                except Exception as e:
+                                    await send_bot_msg(http, chat_id, f"❌ Failed to connect session: `{e}`")
                                 continue
 
                             if step == "awaiting_2fa":
@@ -992,6 +1326,7 @@ async def run_single_account(session_str: str | None) -> None:
     my_username = me.username or ""
     owner_name = me.first_name or "Master"
     ctx = AccountContext(account_id=str(my_id), owner_name=owner_name)
+    active_contexts[str(my_id)] = ctx
     logger.info(f"Logged in account: {owner_name} (@{my_username or 'no_username'}, id={my_id})")
 
     if ctx.state.get("sticker_pack"):
@@ -1206,6 +1541,7 @@ async def run_single_account(session_str: str | None) -> None:
                 "• `.unblock` — Unblock user in DM & reset their counter\n"
                 "• `.recap` — Summarize this DM's recent messages to Saved Messages\n"
                 "• `.setwarn <text|reset>` — Customize away warning message\n"
+                "• `.setimg <url|reset>` — Set custom warning/start image URL\n"
                 "• `.warnon` / `.warnoff` — Toggle away warning notice\n"
                 "• `.setlimit <n>` — Set max AI replies after warning (default 5)\n"
                 "• `.afk [reason]` / `.unafk` — Toggle AFK status\n\n"
@@ -1241,6 +1577,23 @@ async def run_single_account(session_str: str | None) -> None:
             ctx.state["warn_message"] = arg
             ctx.save_state()
             await notify_saved(f"🔔 Updated DM warning message:\n`{arg}`")
+
+    @client.on(events.NewMessage(outgoing=True, pattern=r"^\.setimg(?:\s+(.*))?$"))
+    async def setimg_handler(event):
+        arg = (event.pattern_match.group(1) or "").strip()
+        await clean_command_msg(event)
+        if not arg:
+            cur = ctx.state.get("warn_image_url") or "Default (.env)"
+            await notify_saved(f"Current warning image URL:\n`{cur}`\n\nUse `.setimg <url>` or `.setimg reset`.")
+            return
+        if arg.lower() == "reset":
+            ctx.state["warn_image_url"] = None
+            ctx.save_state()
+            await notify_saved("🔄 Reset warning image URL to default.")
+        else:
+            ctx.state["warn_image_url"] = arg
+            ctx.save_state()
+            await notify_saved(f"🖼️ Updated custom warning image URL:\n`{arg}`")
 
     @client.on(events.NewMessage(outgoing=True, pattern=r"^\.setlimit(?:\s+(\d+))?$"))
     async def setlimit_handler(event):
@@ -1359,7 +1712,7 @@ async def run_single_account(session_str: str | None) -> None:
             await notify_saved(f"❌ Unclone failed: `{e}`")
 
     COMMAND_REGEX = re.compile(
-        r"^\.(stop|start|resume|stopall|startall|status|clear|setpack|warnon|warnoff|setwarn|setlimit|whitelist|unwhitelist|unblock|recap|afk|unafk|persona|tr|save|del|info|id|ask|clone|unclone|help)\b",
+        r"^\.(stop|start|resume|stopall|startall|status|clear|setpack|warnon|warnoff|setwarn|setimg|setlimit|whitelist|unwhitelist|unblock|recap|afk|unafk|persona|tr|save|del|info|id|ask|clone|unclone|help)\b",
         re.IGNORECASE,
     )
 
@@ -1429,7 +1782,7 @@ async def run_single_account(session_str: str | None) -> None:
                 except Exception:
                     pass
                 warn_text = ctx.get_warn_message()
-                warn_img = get_warn_image_url()
+                warn_img = ctx.get_warn_image_url()
                 async with ctx.send_lock:
                     try:
                         async with client.action(chat_id, "typing"):
