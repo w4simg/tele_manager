@@ -130,7 +130,7 @@ def _serialize_state(state: dict) -> dict:
         "warn_image_url": state.get("warn_image_url"),
         "max_ai_replies": int(state.get("max_ai_replies", 5)),
         "afk_reason": state.get("afk_reason"),
-        "active_character_id": state.get("active_character_id") or "yuna",
+        "active_character_id": state.get("active_character_id") or "yue_ling",
         "characters": characters.merge_builtin_characters(state.get("characters")),
     }
 
@@ -154,7 +154,7 @@ def _default_state_dict() -> dict:
         "warn_image_url": None,
         "max_ai_replies": 5,
         "afk_reason": None,
-        "active_character_id": "yuna",
+        "active_character_id": "yue_ling",
         "characters": characters.merge_builtin_characters(None),
     }
 
@@ -490,6 +490,8 @@ def register_api_routes(web_app: web.Application, bridge: dict[str, Any]) -> Non
             "warn_message": str(body.get("warn_message") or "").strip(),
             "warn_image_url": str(body.get("warn_image_url") or "").strip(),
             "is_builtin": bool(chars[idx].get("is_builtin")) if idx >= 0 else False,
+            "user_edited": True,
+            "preset_version": 2,
         }
         if idx >= 0:
             chars[idx] = record

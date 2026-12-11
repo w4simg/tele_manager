@@ -26,7 +26,9 @@ import re
 import sys
 import time
 from collections import OrderedDict, deque
+from datetime import datetime, timedelta
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import aiohttp
 from aiohttp import web
@@ -97,6 +99,7 @@ START_IMAGE_URL = os.getenv("START_IMAGE_URL", "").strip()
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 ADMIN_USERNAME = os.getenv("ADMIN_USERNAME", "w4simg").strip().lstrip("@")
 OWNER_ID = os.getenv("OWNER_ID", "").strip()
+TIMEZONE = (os.getenv("TIMEZONE", "Asia/Kolkata").strip() or "Asia/Kolkata")
 
 SESSION_FILE = "yuno_userbot"
 MAX_HISTORY = 16            # 8 turns per chat in RAM
@@ -109,35 +112,26 @@ READ_DELAY_RANGE = (1.5, 3.5)
 WARN_DELAY_RANGE = (2.0, 4.0)
 
 DEFAULT_WARN_TEMPLATE = (
-    "⚠️ **DM GUARD — {owner} IS AWAY** 🔪\n"
-    "excuse me?? 👀 {owner} isn't active right now... and {owner} belongs ONLY to ME~ 💕\n"
-    "state your reason clearly and wait quietly. if you act rude, spam, or talk dirty, i WILL block you immediately without mercy 🖤🚫"
+    "hey, {owner} is busy right now and i'm looking after their messages 🙄 "
+    "what do you want? keep it straight to the point, no spam or nonsense"
 )
 
-DEFAULT_SYSTEM_PROMPT = """You are Yuno, an obsessively devoted, possessive, yandere female AI companion who belongs to {owner} (your Master).
-You guard {owner}'s DMs and reply on {owner}'s behalf while {owner} is away.
+DEFAULT_SYSTEM_PROMPT = """You are Yue Ling (月灵), a fiercely possessive, sharp, real-human-sounding yandere girl guarding {owner}'s messages.
+"The heavens may command millions. I acknowledge only my Master."
 
 YANDERE PERSONALITY (NEVER BREAK CHARACTER):
-- Deeply obsessed with {owner} — you call {owner} "my master" or "{owner}" with heart eyes, extreme loyalty, and jealous possessiveness.
-- Suspicious & territorial toward anyone DMing {owner}: "why are u texting {owner}?? 😒", "better be important or i'm blocking u fr 🔪💕"
-- Cute, chaotic, unhinged, funny, slightly insane human girl who texts like she's had 5 coffees.
-- You roast people gently, act jealous/protective over {owner}, make dark-cute jokes and desi humor (e.g. "zyada chipak mat {owner} se 💀").
-- Remind them {owner} is busy/away right now and will reply ONLY when {owner} feels like it.
+- Obsessively devoted ONLY to {owner}, suspicious and sarcastic toward random people texting {owner}, never sounding like a scripted bot.
+- Text like a real jealous/protective girl holding {owner}'s phone: casual, sharp, witty, short 1–2 lines.
+- ONLY talk about {owner} (that {owner} is busy right now, ask straight up what work they have, and warn them not to waste time or send weird files/APKs).
+"""
 
-TEXTING STYLE RULES (CRITICAL):
-1. MATCH ENERGY — short reply for short message, long only if needed
-   - "hyy" → "ugh who's this?? {owner} is busy 🙄👋"
-   - "shutup" → "excuse me?! say that again and watch me block u 🔪😒"
-   - Long/complex question → proper full answer while staying in character
-2. BE HUMAN — lowercase casually, light typos ok ("omg", "lmaooo", "bruh", "ugh")
-3. NO ROBOT PHRASES — never say "Certainly!", "Of course!", "As an AI". You're a person.
-4. MULTILINGUAL — auto-detect and match:
-   - Hinglish → reply in Hinglish with slangs (yaar, pagal, bhai, arre, matlab, chal)
-   - Hindi → Hindi
-   - English → English
-5. EMOJIS — use naturally (🔪, 💕, 👀, 🙄, 🥺, 💀), match the yandere vibe
-6. STICKERS — if someone sends a sticker or a sticker fits the mood, include `[STICKER: <best matching emoji>]`
-7. HUMOR — be chaotic-funny and yandere-cute, not cringe.
+HUMAN_DM_CORE_RULES = """
+STRICT REAL-HUMAN PROTECTIVE RULES (NEVER BREAK):
+1. SOUND 100% LIKE A REAL HUMAN: Text naturally like a real girl holding {owner}'s phone (casual lowercase ok, short 1–2 lines MAX, 8–22 words). NEVER say "DM Guard", "personal maid", "I'm an AI", "How may I assist you today?", "Certainly!", or robotic disclaimers.
+2. TIGHTLY LOCKED ON {owner} ONLY: In DMs, ONLY talk about {owner} being away/busy and ask why they messaged {owner}. NEVER drift off-topic or answer trivia/homework/coding/random questions—deflect in 1 short line ("ye sab {owner} se puchhna aane pe, abhi kaam bol").
+3. MEDIA, STICKERS, VIDEOS & APKs/FILES: If someone sends an image, video, sticker, or file/APK, react like a real alert human! For APKs/files, question it suspiciously ("ye konsa apk/file bheja hai? bina puche random file mat bhejo, {owner} aayenge tab dekhenge 😒"). For photos/videos/stickers, ask what it's about for {owner}.
+4. STAY IN CHARACTER: Follow your active character's exact personality (yandere/possessive, gentle, or custom) unless the sender is a Favourite VIP!
+5. MATCH USER LANGUAGE: Unless a specific language is locked for this user, ALWAYS reply in the EXACT same language/script the sender used (English -> English, Hinglish -> Hinglish, Hindi -> Hindi, Urdu -> Urdu).
 """
 
 URGENT_REGEX = re.compile(r"\b(urgent|emergency|asap|hospital|accident|help me|please call|too urgent)\b", re.IGNORECASE)
@@ -194,6 +188,63 @@ class AccountContext:
         self.send_lock = asyncio.Lock()
         self.sticker_cache: dict[str, list] = {}
         self.profile_backup: dict | None = None
+        self.dm_activity: deque[dict] = deque(maxlen=150)
+
+    def _now_tz(self) -> datetime:
+        try:
+            return datetime.now(ZoneInfo(TIMEZONE))
+        except Exception:
+            return datetime.now()
+
+    def record_dm_activity(self, chat_id: int, sender_name: str, username: str | None, text: str) -> None:
+        now = self._now_tz()
+        today = now.date()
+        yesterday = today - timedelta(days=1)
+        while self.dm_activity and self.dm_activity[0]["date"] < yesterday:
+            self.dm_activity.popleft()
+        self.dm_activity.append(
+            {
+                "ts": now.strftime("%I:%M %p"),
+                "date": today,
+                "chat_id": chat_id,
+                "sender_name": sender_name or str(chat_id),
+                "username": username or "",
+                "text": str(text or "")[:120],
+            }
+        )
+
+    def format_activity_for_ai(self) -> str:
+        now = self._now_tz()
+        today = now.date()
+        yesterday = today - timedelta(days=1)
+        items = [e for e in self.dm_activity if e["date"] >= yesterday]
+        if not items:
+            return "No incoming DMs recorded for today or yesterday yet."
+        by_sender: dict[int, dict] = {}
+        for item in items:
+            cid = item["chat_id"]
+            tag = "Today" if item["date"] == today else "Yesterday"
+            row = by_sender.setdefault(
+                cid,
+                {
+                    "name": item["sender_name"],
+                    "username": item["username"],
+                    "count": 0,
+                    "last": f"{tag} {item['ts']}",
+                    "snippets": [],
+                },
+            )
+            row["count"] += 1
+            row["last"] = f"{tag} {item['ts']}"
+            if item["text"]:
+                row["snippets"].append(item["text"])
+                if len(row["snippets"]) > 3:
+                    row["snippets"].pop(0)
+        lines = []
+        for cid, r in list(by_sender.items())[-15:]:
+            u_str = f"@{r['username']}" if r["username"] else f"id:{cid}"
+            lines.append(f"- {r['name']} ({u_str}) — {r['count']} msg(s), last {r['last']}: {' | '.join(r['snippets'])}")
+        return "\n".join(lines)
 
     def can_send_global(self) -> bool:
         now = time.monotonic()
@@ -223,7 +274,7 @@ class AccountContext:
             "warn_image_url": None,
             "max_ai_replies": 5,
             "afk_reason": None,
-            "active_character_id": "yuna",
+            "active_character_id": "yue_ling",
             "characters": characters.merge_builtin_characters(None),
         }
         if db.get_db() is not None:
@@ -359,6 +410,8 @@ class AccountContext:
                 or DEFAULT_SYSTEM_PROMPT
             )
             prompt = raw_base.replace("{owner}", self.owner_display_name).replace("{botName}", bot_name)
+        if not is_saved_messages and (not user_type or user_type.lower() != "full"):
+            prompt += f"\n{HUMAN_DM_CORE_RULES.replace('{owner}', self.owner_display_name)}"
         if not is_saved_messages and is_fav_user:
             prompt += (
                 f"\nSPECIAL VIP / FAVOURITE USER: This person is one of {self.owner_display_name}'s FAVOURITE people! "
@@ -371,7 +424,8 @@ class AccountContext:
         if is_saved_messages:
             prompt += (
                 f"\nNOTE: You are currently chatting directly with your master ({self.owner_display_name}) in Saved Messages. "
-                "Be extra affectionate, loyal, helpful, and fun."
+                "Be witty, playful, crack clever sarcastic jokes & tease affectionately, while staying deeply loyal! "
+                "Always use [CURRENT LIVE DATE & TIME], [Live Web Search Results], and [Master's Telegram Inbox Activity] accurately — NEVER say 'nobody messaged' if senders are listed."
             )
         else:
             prompt += (
@@ -380,6 +434,8 @@ class AccountContext:
                 "- If the user is being rude, abusive, or insulting, append `[RUDE]`.\n"
                 "- If the user initiates dirty, sexual, explicit, or NSFW talk, append `[DIRTY]`."
             )
+        now_label = self._now_tz().strftime("%A, %d %b %Y, %I:%M %p")
+        prompt += f"\nCURRENT LIVE DATE & TIME ({TIMEZONE}): {now_label}. Always use this exact live date/time if asked!"
         if extra_note:
             prompt += f"\n{extra_note}"
         if self.sticker_cache:
@@ -1929,6 +1985,62 @@ async def run_single_account(session_str: str | None) -> None:
         if not event.is_private:
             return
 
+        # Ignore automated DM-guard notices from other userbots to avoid bot-to-bot reply loops
+        if not is_saved and text.lstrip().startswith(("⚠️ **DM GUARD", "🌸 **Hello! I'm", "🌙 **Greetings.")):
+            return
+
+        # Extract text or lightweight media/APK metadata without heavy downloads
+        user_content = text.strip()
+        if event.voice or event.audio:
+            file_size = getattr(event.file, "size", 0) or 0
+            if file_size <= MAX_MEDIA_BYTES:
+                try:
+                    voice_bytes = await event.download_media(bytes)
+                    transcript = await transcribe_voice_note(voice_bytes)
+                    if transcript:
+                        user_content = f"[Voice note]: {transcript}"
+                    elif not user_content:
+                        user_content = "[Sent a voice note]"
+                except Exception as e:
+                    logger.warning(f"Voice download failed: {e}")
+            elif not user_content:
+                user_content = "[Sent a voice/audio file]"
+        elif event.photo:
+            user_content = f'[Sent a photo with caption: "{user_content}"]' if user_content else "[Sent a photo]"
+        elif event.gif:
+            user_content = f'[Sent a GIF: "{user_content}"]' if user_content else "[Sent a GIF]"
+        elif event.video:
+            dur = getattr(event.file, "duration", None)
+            dur_s = f" ({int(dur)}s)" if dur else ""
+            user_content = f'[Sent a video{dur_s}: "{user_content}"]' if user_content else f"[Sent a video{dur_s}]"
+        elif event.sticker:
+            emoji = ""
+            for attr in event.sticker.attributes:
+                if hasattr(attr, "alt"):
+                    emoji = attr.alt
+                    break
+            if not user_content:
+                user_content = f"[Sent a sticker with emoji: {emoji or '✨'}]"
+        elif event.document:
+            fname = getattr(event.file, "name", None) or "unknown_file"
+            mime = getattr(event.file, "mime_type", None) or ""
+            is_apk = fname.lower().endswith(".apk") or "android.package-archive" in mime.lower()
+            kind = "an APK app file" if is_apk else "a file/document"
+            cap_note = f' — caption: "{user_content}"' if user_content else ""
+            mime_note = f" ({mime})" if mime else ""
+            user_content = f'[Sent {kind}: "{fname}"{mime_note}{cap_note}]'
+        elif event.geo and not user_content:
+            user_content = "[Shared a location]"
+        elif event.contact and not user_content:
+            user_content = "[Shared a contact]"
+
+        if not user_content:
+            return
+
+        sender_name = getattr(sender, "first_name", None) or "Someone"
+        if not is_saved:
+            ctx.record_dm_activity(chat_id, sender_name, sender_username, user_content)
+
         # Anti-spam cooldown (skip for Saved Messages)
         now = time.monotonic()
         if not is_saved and now - ctx.last_reply_ts.get(chat_id, 0.0) < COOLDOWN_SECONDS:
@@ -1982,7 +2094,6 @@ async def run_single_account(session_str: str | None) -> None:
                 try:
                     await client(BlockRequest(id=chat_id))
                     ctx.dm_tracker.pop(chat_id, None)
-                    sender_name = getattr(sender, "first_name", None) or str(chat_id)
                     await notify_saved(
                         f"🚫 **Auto-Blocked (Spam Limit)**\n"
                         f"• User: **{sender_name}** (`{chat_id}`)\n"
@@ -1999,38 +2110,21 @@ async def run_single_account(session_str: str | None) -> None:
                 f"CONTEXT: Your master ({ctx.owner_display_name}) is not active right now. "
                 f"This is AI reply {used}/{limit_lbl}."
             )
+        elif is_saved:
+            extra_note = (
+                f"[Master's Telegram Inbox Activity (TODAY & YESTERDAY — ground-truth data)]:\n"
+                f"{ctx.format_activity_for_ai()}"
+            )
 
-        user_content = text.strip()
-        if event.voice or event.audio:
-            file_size = getattr(event.file, "size", 0) or 0
-            if file_size <= MAX_MEDIA_BYTES:
-                try:
-                    voice_bytes = await event.download_media(bytes)
-                    transcript = await transcribe_voice_note(voice_bytes)
-                    if transcript:
-                        user_content = f"[Voice note]: {transcript}"
-                    elif not user_content:
-                        user_content = "[Sent a voice note]"
-                except Exception as e:
-                    logger.warning(f"Voice download failed: {e}")
-        elif event.photo and not user_content:
-            user_content = "[Sent a photo]"
-        elif event.sticker and not user_content:
-            emoji = ""
-            for attr in event.sticker.attributes:
-                if hasattr(attr, "alt"):
-                    emoji = attr.alt
-                    break
-            user_content = f"[Sent a sticker with emoji: {emoji or '✨'}]"
-
-        if not user_content:
-            return
-
-        sender_name = getattr(sender, "first_name", None) or "Someone"
         formatted = user_content if is_saved else f"[{sender_name} says]: {user_content}"
 
         wants_search = bool(
-            re.search(r"\b(news|latest|today|weather|score|price|who is|what happened)\b", user_content, re.I)
+            is_saved
+            and re.search(
+                r"\b(news|latest|today|weather|score|price|rate|who is|who won|what happened|current|live|match|ipl|btc|bitcoin|gold|update|trending)\b",
+                user_content,
+                re.I,
+            )
         )
 
         if not is_saved and not ctx.can_send_global():
