@@ -13,6 +13,8 @@ from typing import Any
 from dotenv import load_dotenv
 from pymongo import MongoClient
 
+import characters
+
 load_dotenv()
 logger = logging.getLogger("yuno_db")
 
@@ -91,6 +93,8 @@ def save_userbot_config(config: dict[str, Any], account_id: str = "config") -> N
             "warn_image_url": config.get("warn_image_url"),
             "max_ai_replies": int(config.get("max_ai_replies", 5)),
             "afk_reason": config.get("afk_reason"),
+            "active_character_id": config.get("active_character_id") or "yuna",
+            "characters": characters.merge_builtin_characters(config.get("characters")),
         }
         db["userbot_state"].update_one(
             {"_id": doc_id},

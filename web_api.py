@@ -19,6 +19,7 @@ from telethon.errors import (
 from telethon.sessions import StringSession
 
 import auth_utils
+import characters
 import db
 
 logger = logging.getLogger("yuno_web_api")
@@ -129,6 +130,8 @@ def _serialize_state(state: dict) -> dict:
         "warn_image_url": state.get("warn_image_url"),
         "max_ai_replies": int(state.get("max_ai_replies", 5)),
         "afk_reason": state.get("afk_reason"),
+        "active_character_id": state.get("active_character_id") or "yuna",
+        "characters": characters.merge_builtin_characters(state.get("characters")),
     }
 
 
@@ -151,6 +154,8 @@ def _default_state_dict() -> dict:
         "warn_image_url": None,
         "max_ai_replies": 5,
         "afk_reason": None,
+        "active_character_id": "yuna",
+        "characters": characters.merge_builtin_characters(None),
     }
 
 
@@ -216,6 +221,10 @@ def _apply_state_patch(state: dict, patch: dict, allowed_langs: dict[str, str]) 
             for k, v in patch["user_languages"].items()
             if str(v).strip()
         }
+    if "active_character_id" in patch:
+        state["active_character_id"] = str(patch["active_character_id"]).strip() if patch["active_character_id"] else None
+    if isinstance(patch.get("characters"), list):
+        state["characters"] = characters.merge_builtin_characters(patch["characters"])
 
 
 async def _send_bot_notice(bot_token: str, chat_id: int, text: str) -> None:
@@ -454,6 +463,97 @@ def register_api_routes(web_app: web.Application, bridge: dict[str, Any]) -> Non
         else:
             db.save_userbot_config(state, account_id=account_id)
         return _json_response(request, {"ok": True, "accountId": account_id, "key": key, "state": _serialize_state(state)})
+
+    async def api_upsert_character(request: web.Request) -> web.Response:
+        auth = _require_auth(request)
+        if isinstance(auth, web.Response):
+            return auth
+        account_id = request.match_info["account_id"]
+        body = await request.json()
+        name = str(body.get("name") or "").strip()
+        personality = str(body.get("personality") or "").strip()
+        if not name or not personality:
+            return _json_response(request, {"error": "Character name and personality are required"}, status=400)
+
+        ctx = active_contexts.get(account_id)
+        state = ctx.state if ctx else db.load_userbot_config(_default_state_dict(), account_id=account_id)
+        chars = characters.merge_builtin_characters(state.get("characters"))
+        safe_slug = "".join(ch if ch.isalnum() else "_" for ch in name.lower()).strip("_") or "custom"
+        char_id = str(body.get("id") or "").strip() or f"char_{safe_slug}_{int(time.time())}"
+        idx = next((i for i, c in enumerate(chars) if c.get("id") == char_id), -1)
+        record = {
+            "id": char_id,
+            "name": name,
+            "title": str(body.get("title") or "Custom Character").strip(),
+            "tagline": str(body.get("tagline") or "").strip(),
+            "personality": personality,
+            "warn_message": str(body.get("warn_message") or "").strip(),
+            "warn_image_url": str(body.get("warn_image_url") or "").strip(),
+            "is_builtin": bool(chars[idx].get("is_builtin")) if idx >= 0 else False,
+        }
+        if idx >= 0:
+            chars[idx] = record
+        else:
+            chars.append(record)
+        state["characters"] = chars
+        if state.get("active_character_id") == char_id:
+            state["custom_persona"] = record["personality"]
+            state["warn_message"] = record["warn_message"] or None
+            if record["warn_image_url"]:
+                state["warn_image_url"] = record["warn_image_url"]
+        if ctx:
+            ctx.save_state()
+        else:
+            db.save_userbot_config(state, account_id=account_id)
+        return _json_response(request, {"ok": True, "character": record, "state": _serialize_state(state)})
+
+    async def api_activate_character(request: web.Request) -> web.Response:
+        auth = _require_auth(request)
+        if isinstance(auth, web.Response):
+            return auth
+        account_id = request.match_info["account_id"]
+        body = await request.json()
+        char_id = str(body.get("id") or "").strip()
+        ctx = active_contexts.get(account_id)
+        state = ctx.state if ctx else db.load_userbot_config(_default_state_dict(), account_id=account_id)
+        chars = characters.merge_builtin_characters(state.get("characters"))
+        found = next((c for c in chars if c.get("id") == char_id), None)
+        if not found:
+            return _json_response(request, {"error": "Character not found"}, status=404)
+        state["characters"] = chars
+        state["active_character_id"] = found["id"]
+        state["custom_persona"] = found.get("personality") or None
+        state["warn_message"] = found.get("warn_message") or None
+        state["warn_image_url"] = found.get("warn_image_url") or None
+        if ctx:
+            ctx.save_state()
+        else:
+            db.save_userbot_config(state, account_id=account_id)
+        return _json_response(request, {"ok": True, "active_character_id": found["id"], "state": _serialize_state(state)})
+
+    async def api_delete_character(request: web.Request) -> web.Response:
+        auth = _require_auth(request)
+        if isinstance(auth, web.Response):
+            return auth
+        account_id = request.match_info["account_id"]
+        body = await request.json()
+        char_id = str(body.get("id") or "").strip()
+        ctx = active_contexts.get(account_id)
+        state = ctx.state if ctx else db.load_userbot_config(_default_state_dict(), account_id=account_id)
+        chars = characters.merge_builtin_characters(state.get("characters"))
+        target = next((c for c in chars if c.get("id") == char_id), None)
+        if not target:
+            return _json_response(request, {"error": "Character not found"}, status=404)
+        if target.get("is_builtin"):
+            return _json_response(request, {"error": "Built-in characters cannot be deleted"}, status=400)
+        state["characters"] = [c for c in chars if c.get("id") != char_id]
+        if state.get("active_character_id") == char_id:
+            state["active_character_id"] = "yuna"
+        if ctx:
+            ctx.save_state()
+        else:
+            db.save_userbot_config(state, account_id=account_id)
+        return _json_response(request, {"ok": True, "state": _serialize_state(state)})
 
     async def api_list_users(request: web.Request) -> web.Response:
         auth = _require_auth(request)
@@ -695,6 +795,9 @@ def register_api_routes(web_app: web.Application, bridge: dict[str, Any]) -> Non
     web_app.router.add_patch("/api/accounts/{account_id}/state", api_patch_state)
     web_app.router.add_put("/api/accounts/{account_id}/state", api_patch_state)
     web_app.router.add_post("/api/accounts/{account_id}/contacts", api_upsert_contact)
+    web_app.router.add_post("/api/accounts/{account_id}/characters", api_upsert_character)
+    web_app.router.add_post("/api/accounts/{account_id}/characters/activate", api_activate_character)
+    web_app.router.add_delete("/api/accounts/{account_id}/characters", api_delete_character)
     web_app.router.add_get("/api/users", api_list_users)
     web_app.router.add_post("/api/users/promote", api_promote_user)
     web_app.router.add_post("/api/users/demote", api_demote_user)

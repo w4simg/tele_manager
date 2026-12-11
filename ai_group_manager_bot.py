@@ -50,6 +50,7 @@ from telethon.tl.types import (
     User,
 )
 
+import characters
 import cloner
 import db
 import web_api
@@ -222,15 +223,20 @@ class AccountContext:
             "warn_image_url": None,
             "max_ai_replies": 5,
             "afk_reason": None,
+            "active_character_id": "yuna",
+            "characters": characters.merge_builtin_characters(None),
         }
         if db.get_db() is not None:
-            return db.load_userbot_config(default, account_id=self.account_id)
+            loaded = db.load_userbot_config(default, account_id=self.account_id)
+            loaded["characters"] = characters.merge_builtin_characters(loaded.get("characters"))
+            return loaded
 
         if self.state_file.exists():
             try:
                 data = json.loads(self.state_file.read_text(encoding="utf-8"))
                 for k, v in default.items():
                     data.setdefault(k, v)
+                data["characters"] = characters.merge_builtin_characters(data.get("characters"))
                 return data
             except Exception as e:
                 logger.warning(f"Could not read {self.state_file}: {e}")
@@ -269,13 +275,19 @@ class AccountContext:
             self.chat_histories.popitem(last=False)
 
     def get_warn_message(self) -> str:
-        custom = self.state.get("warn_message")
+        active_char, bot_name = characters.get_active_character(self.state)
+        custom = self.state.get("warn_message") or (active_char.get("warn_message") if active_char else None)
         if custom:
-            return custom.replace("{owner}", self.owner_display_name)
+            return custom.replace("{owner}", self.owner_display_name).replace("{botName}", bot_name)
         return DEFAULT_WARN_TEMPLATE.format(owner=self.owner_display_name)
 
     def get_warn_image_url(self) -> str | None:
-        raw = self.state.get("warn_image_url") or START_IMAGE_URL
+        active_char, _ = characters.get_active_character(self.state)
+        raw = (
+            self.state.get("warn_image_url")
+            or (active_char.get("warn_image_url") if active_char else None)
+            or START_IMAGE_URL
+        )
         if not raw:
             return None
         urls = [u.strip() for u in str(raw).split(",") if u.strip()]
@@ -332,17 +344,21 @@ class AccountContext:
         is_fav_user: bool = False,
         user_language: str | None = None,
     ) -> str:
+        active_char, bot_name = characters.get_active_character(self.state)
         if not is_saved_messages and user_type and user_type.lower() not in ("yandere", "default"):
             preset = USER_TYPE_MODES.get(user_type.lower())
-            mode_instruction = (preset or user_type).replace("{owner}", self.owner_display_name)
+            mode_instruction = (preset or user_type).replace("{owner}", self.owner_display_name).replace("{botName}", bot_name)
             prompt = (
-                f"You are Yuno, {self.owner_display_name}'s personal AI companion guarding their Telegram DMs.\n"
+                f"You are {bot_name}, {self.owner_display_name}'s personal AI companion guarding their Telegram DMs.\n"
                 f"PERSONALITY / MODE FOR THIS USER: {mode_instruction}"
             )
         else:
-            prompt = self.state.get("custom_persona") or DEFAULT_SYSTEM_PROMPT.format(
-                owner=self.owner_display_name
+            raw_base = (
+                self.state.get("custom_persona")
+                or (active_char.get("personality") if active_char else None)
+                or DEFAULT_SYSTEM_PROMPT
             )
+            prompt = raw_base.replace("{owner}", self.owner_display_name).replace("{botName}", bot_name)
         if not is_saved_messages and is_fav_user:
             prompt += (
                 f"\nSPECIAL VIP / FAVOURITE USER: This person is one of {self.owner_display_name}'s FAVOURITE people! "
