@@ -77,6 +77,13 @@ def save_userbot_config(config: dict[str, Any], account_id: str = "config") -> N
             "global_paused": bool(config.get("global_paused", False)),
             "paused_chats": list(config.get("paused_chats", [])),
             "whitelisted_chats": list(config.get("whitelisted_chats", [])),
+            "fav_users": list(config.get("fav_users", [])),
+            "user_types": dict(config.get("user_types") or {}),
+            "user_limits": dict(config.get("user_limits") or {}),
+            "user_languages": dict(config.get("user_languages") or {}),
+            "default_language": config.get("default_language") or "auto",
+            "reply_delay_min": float(config.get("reply_delay_min", 1.5)),
+            "reply_delay_max": float(config.get("reply_delay_max", 3.5)),
             "sticker_pack": config.get("sticker_pack"),
             "custom_persona": config.get("custom_persona"),
             "warn_enabled": bool(config.get("warn_enabled", True)),
@@ -134,15 +141,27 @@ def get_bot_user(user_id: int) -> dict[str, Any] | None:
         return None
 
 
-def set_user_promoted(user_id: int, promoted: bool) -> None:
+def set_user_promoted(
+    user_id: int,
+    promoted: bool,
+    plan: str = "premium",
+    expires_at: str | None = None,
+    note: str = "",
+) -> None:
     db = get_db()
     if db is None:
         return
     try:
-        update: dict[str, Any] = {"$set": {"user_id": user_id, "promoted": promoted}}
+        fields: dict[str, Any] = {
+            "user_id": user_id,
+            "promoted": promoted,
+            "plan": plan or "premium",
+            "expires_at": expires_at,
+            "note": note or "",
+        }
         if not promoted:
-            update["$set"]["string_session"] = None
-        db["bot_users"].update_one({"_id": str(user_id)}, update, upsert=True)
+            fields["string_session"] = None
+        db["bot_users"].update_one({"_id": str(user_id)}, {"$set": fields}, upsert=True)
     except Exception as e:
         logger.warning(f"MongoDB set_user_promoted error: {e}")
 

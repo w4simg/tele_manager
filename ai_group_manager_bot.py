@@ -52,6 +52,7 @@ from telethon.tl.types import (
 
 import cloner
 import db
+import web_api
 
 try:
     from ddgs import DDGS
@@ -67,6 +68,21 @@ logging.basicConfig(
 logging.getLogger("telethon").setLevel(logging.WARNING)
 logging.getLogger("httpx").setLevel(logging.WARNING)
 logger = logging.getLogger("yuno_userbot")
+RECENT_LOGS: deque[str] = deque(maxlen=120)
+STARTED_AT = time.time()
+
+
+class _RingLogHandler(logging.Handler):
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            RECENT_LOGS.append(self.format(record))
+        except Exception:
+            pass
+
+
+_ring_handler = _RingLogHandler()
+_ring_handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s"))
+logger.addHandler(_ring_handler)
 
 # ─── Config & Environment ─────────────────────────────────────────────────────
 load_dotenv()
@@ -135,6 +151,33 @@ DIRTY_REGEX = re.compile(
 
 groq_client = AsyncGroq(api_key=GROQ_API_KEY) if GROQ_API_KEY else None
 
+ALLOWED_LANGUAGES = {
+    "1": "hindi",
+    "hindi": "hindi",
+    "2": "hindi+english",
+    "hindi+english": "hindi+english",
+    "hinglish": "hindi+english",
+    "3": "english",
+    "english": "english",
+    "4": "urdu",
+    "urdu": "urdu",
+}
+
+LANGUAGE_INSTRUCTIONS = {
+    "hindi": "STRICT LANGUAGE RULE: Reply ONLY in polite Hindi (Devanagari script).",
+    "hindi+english": "STRICT LANGUAGE RULE: Reply ONLY in natural Hinglish (Hindi + English in Roman script).",
+    "english": "STRICT LANGUAGE RULE: Reply ONLY in English.",
+    "urdu": "STRICT LANGUAGE RULE: Reply ONLY in polite Urdu.",
+}
+
+USER_TYPE_MODES = {
+    "maid": "Gentle, caring, lightly-yandere maid. Say {owner} is away and ask why they messaged.",
+    "strict": "Very brief, strict DM guard. One short line: {owner} is away, state urgent reason or wait.",
+    "friendly": "Warm, casual human friend vibe while {owner} is away. Light normal chat only.",
+    "professional": "Polite human secretary (no yandere). Briefly say {owner} is unavailable and take a note.",
+    "full": "Full trusted-user assistant mode. Mention {owner} is away and help with any questions or tasks.",
+}
+
 
 # ─── Per-Account Isolated Context ─────────────────────────────────────────────
 class AccountContext:
@@ -165,6 +208,13 @@ class AccountContext:
             "global_paused": False,
             "paused_chats": [],
             "whitelisted_chats": [],
+            "fav_users": [],
+            "user_types": {},
+            "user_limits": {},
+            "user_languages": {},
+            "default_language": "auto",
+            "reply_delay_min": 1.5,
+            "reply_delay_max": 3.5,
             "sticker_pack": None,
             "custom_persona": None,
             "warn_enabled": True,
@@ -231,10 +281,75 @@ class AccountContext:
         urls = [u.strip() for u in str(raw).split(",") if u.strip()]
         return random.choice(urls) if urls else None
 
-    def build_system_prompt(self, is_saved_messages: bool = False, extra_note: str = "") -> str:
-        prompt = self.state.get("custom_persona") or DEFAULT_SYSTEM_PROMPT.format(
-            owner=self.owner_display_name
-        )
+    def _norm_key(self, raw) -> str:
+        s = str(raw or "").strip()
+        if s.startswith("@"):
+            return s[1:].lower()
+        return s if s.lstrip("-").isdigit() else s.lower()
+
+    def is_fav_user(self, sender_keys: list[str]) -> bool:
+        favs = {self._norm_key(x) for x in (self.state.get("fav_users") or [])}
+        return any(self._norm_key(k) in favs for k in sender_keys if k)
+
+    def is_paused_chat(self, chat_id: int, sender_keys: list[str]) -> bool:
+        paused = {self._norm_key(x) for x in (self.state.get("paused_chats") or [])}
+        return self._norm_key(chat_id) in paused or any(self._norm_key(k) in paused for k in sender_keys if k)
+
+    def is_whitelisted_chat(self, chat_id: int, sender_keys: list[str]) -> bool:
+        wl = {self._norm_key(x) for x in (self.state.get("whitelisted_chats") or [])}
+        return self._norm_key(chat_id) in wl or any(self._norm_key(k) in wl for k in sender_keys if k)
+
+    def get_user_type(self, sender_keys: list[str]) -> str | None:
+        ut = self.state.get("user_types") or {}
+        for k in sender_keys:
+            nk = self._norm_key(k)
+            if nk in ut:
+                return ut[nk]
+        return None
+
+    def get_user_limit(self, sender_keys: list[str]) -> int:
+        ul = self.state.get("user_limits") or {}
+        for k in sender_keys:
+            nk = self._norm_key(k)
+            if nk in ul:
+                return int(ul[nk])
+        return int(self.state.get("max_ai_replies", 5))
+
+    def get_user_language(self, sender_keys: list[str]) -> str | None:
+        ul = self.state.get("user_languages") or {}
+        for k in sender_keys:
+            nk = self._norm_key(k)
+            if nk in ul:
+                return ul[nk]
+        dl = str(self.state.get("default_language") or "auto").lower()
+        return None if dl == "auto" else dl
+
+    def build_system_prompt(
+        self,
+        is_saved_messages: bool = False,
+        extra_note: str = "",
+        user_type: str | None = None,
+        is_fav_user: bool = False,
+        user_language: str | None = None,
+    ) -> str:
+        if not is_saved_messages and user_type and user_type.lower() not in ("yandere", "default"):
+            preset = USER_TYPE_MODES.get(user_type.lower())
+            mode_instruction = (preset or user_type).replace("{owner}", self.owner_display_name)
+            prompt = (
+                f"You are Yuno, {self.owner_display_name}'s personal AI companion guarding their Telegram DMs.\n"
+                f"PERSONALITY / MODE FOR THIS USER: {mode_instruction}"
+            )
+        else:
+            prompt = self.state.get("custom_persona") or DEFAULT_SYSTEM_PROMPT.format(
+                owner=self.owner_display_name
+            )
+        if not is_saved_messages and is_fav_user:
+            prompt += (
+                f"\nSPECIAL VIP / FAVOURITE USER: This person is one of {self.owner_display_name}'s FAVOURITE people! "
+                "Drop any hostility or suspicion — be extra warm, sweet, happy, and welcoming to them 💕."
+            )
+        if not is_saved_messages and user_language and user_language in LANGUAGE_INSTRUCTIONS:
+            prompt += f"\n{LANGUAGE_INSTRUCTIONS[user_language]}"
         if self.state.get("afk_reason"):
             prompt += f"\nNOTE: {self.owner_display_name} is currently AFK. Reason: {self.state['afk_reason']}."
         if is_saved_messages:
@@ -407,8 +522,17 @@ async def generate_ai_reply(
     is_saved_messages: bool = False,
     use_web_search: bool = False,
     extra_note: str = "",
+    user_type: str | None = None,
+    is_fav_user: bool = False,
+    user_language: str | None = None,
 ) -> str:
-    system_prompt = ctx.build_system_prompt(is_saved_messages=is_saved_messages, extra_note=extra_note)
+    system_prompt = ctx.build_system_prompt(
+        is_saved_messages=is_saved_messages,
+        extra_note=extra_note,
+        user_type=user_type,
+        is_fav_user=is_fav_user,
+        user_language=user_language,
+    )
     history = ctx.get_history(chat_id)
 
     web_context = ""
@@ -498,6 +622,18 @@ async def health_check(request):
 async def start_webserver() -> None:
     web_app = web.Application()
     web_app.router.add_get("/", health_check)
+    web_api.register_api_routes(
+        web_app,
+        {
+            "active_contexts": active_contexts,
+            "active_promoted_tasks": active_promoted_tasks,
+            "start_promoted_userbot": start_promoted_userbot,
+            "stop_promoted_userbot": stop_promoted_userbot,
+            "recent_logs": RECENT_LOGS,
+            "allowed_languages": ALLOWED_LANGUAGES,
+            "started_at": STARTED_AT,
+        },
+    )
     runner = web.AppRunner(web_app)
     await runner.setup()
     port = int(os.environ.get("PORT", 8080))
@@ -1764,8 +1900,13 @@ async def run_single_account(session_str: str | None) -> None:
                 ctx.add_history(chat_id, "assistant", text)
             return
 
+        sender_keys = [str(chat_id)]
+        sender_username = getattr(sender, "username", None)
+        if sender_username:
+            sender_keys.append(sender_username.lower())
+
         if not is_saved:
-            if ctx.state["global_paused"] or chat_id in ctx.state["paused_chats"]:
+            if ctx.state["global_paused"] or ctx.is_paused_chat(chat_id, sender_keys):
                 return
 
         # DM-only: ignore all groups and channels
@@ -1777,16 +1918,21 @@ async def run_single_account(session_str: str | None) -> None:
         if not is_saved and now - ctx.last_reply_ts.get(chat_id, 0.0) < COOLDOWN_SECONDS:
             return
 
+        is_whitelisted = ctx.is_whitelisted_chat(chat_id, sender_keys)
+        is_fav = ctx.is_fav_user(sender_keys)
+        user_type = ctx.get_user_type(sender_keys)
+        user_lang = ctx.get_user_language(sender_keys)
+
         # DM Warning -> N AI Replies -> Silence -> Auto-Block Flow
         extra_note = ""
         if event.is_private and not is_saved:
-            max_replies = int(ctx.state.get("max_ai_replies", 5))
+            max_replies = ctx.get_user_limit(sender_keys)
             action = evaluate_dm_action(
                 chat_id=chat_id,
                 tracker=ctx.dm_tracker,
                 max_replies=max_replies,
                 warn_enabled=bool(ctx.state.get("warn_enabled", True)),
-                is_whitelisted=(chat_id in ctx.state["whitelisted_chats"]),
+                is_whitelisted=(is_whitelisted or max_replies == -1),
             )
             if action == "warn":
                 if not ctx.can_send_global():
@@ -1832,9 +1978,10 @@ async def run_single_account(session_str: str | None) -> None:
                 return
 
             used = ctx.dm_tracker.get(chat_id, {}).get("ai_count", 0)
+            limit_lbl = "unlimited" if max_replies == -1 else str(max_replies)
             extra_note = (
-                f"CONTEXT: Your master ({ctx.owner_display_name}) is not active right now. The user already received the away warning. "
-                f"This is AI reply {used}/{max_replies} before you stop replying."
+                f"CONTEXT: Your master ({ctx.owner_display_name}) is not active right now. "
+                f"This is AI reply {used}/{limit_lbl}."
             )
 
         user_content = text.strip()
@@ -1875,7 +2022,7 @@ async def run_single_account(session_str: str | None) -> None:
             return
 
         # Instant block on dirty/sexual talk (pre-AI check)
-        if not is_saved and chat_id not in ctx.state["whitelisted_chats"] and DIRTY_REGEX.search(user_content):
+        if not is_saved and not is_whitelisted and DIRTY_REGEX.search(user_content):
             try:
                 await client.send_message(
                     chat_id,
@@ -1897,7 +2044,9 @@ async def run_single_account(session_str: str | None) -> None:
 
         # Human-like read delay before marking read & typing
         if not is_saved:
-            await asyncio.sleep(random.uniform(*READ_DELAY_RANGE))
+            d_min = max(0.0, float(ctx.state.get("reply_delay_min", READ_DELAY_RANGE[0])))
+            d_max = max(d_min, float(ctx.state.get("reply_delay_max", READ_DELAY_RANGE[1])))
+            await asyncio.sleep(random.uniform(d_min, d_max))
             try:
                 await client.send_read_acknowledge(chat_id, max_id=event.id)
             except Exception:
@@ -1912,6 +2061,9 @@ async def run_single_account(session_str: str | None) -> None:
                     is_saved_messages=is_saved,
                     use_web_search=wants_search,
                     extra_note=extra_note,
+                    user_type=user_type,
+                    is_fav_user=is_fav,
+                    user_language=user_lang,
                 )
                 typing_delay = (
                     0.4
@@ -1931,12 +2083,15 @@ async def run_single_account(session_str: str | None) -> None:
                 is_saved_messages=is_saved,
                 use_web_search=wants_search,
                 extra_note=extra_note,
+                user_type=user_type,
+                is_fav_user=is_fav,
+                user_language=user_lang,
             )
 
         cleaned_reply, is_urgent, is_rude, is_dirty = extract_flags(reply, user_content)
 
         # Instant block if AI flagged dirty/NSFW talk
-        if not is_saved and is_dirty and chat_id not in ctx.state["whitelisted_chats"]:
+        if not is_saved and is_dirty and not is_whitelisted:
             try:
                 await client.send_message(
                     chat_id,
@@ -1967,7 +2122,7 @@ async def run_single_account(session_str: str | None) -> None:
                     f"• Message: > {user_content[:400]}"
                 )
 
-        if not is_saved and is_rude and chat_id not in ctx.state["whitelisted_chats"]:
+        if not is_saved and is_rude and not is_whitelisted:
             entry = ctx.dm_tracker.setdefault(
                 chat_id,
                 {"warned": False, "ai_count": 0, "post_limit_count": 0, "rude_count": 0, "urgent_notified": False},
@@ -2001,6 +2156,7 @@ async def run_single_account(session_str: str | None) -> None:
     try:
         await client.run_until_disconnected()
     finally:
+        active_contexts.pop(str(my_id), None)
         await client.disconnect()
 
 
