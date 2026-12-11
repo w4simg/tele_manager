@@ -1,0 +1,8 @@
+python-dotenv
+ddgs
+groq
+requests
+telethon
+aiohttp
+pymongo
+dnspython

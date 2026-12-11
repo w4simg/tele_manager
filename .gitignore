@@ -1,0 +1,12 @@
+.env
+__pycache__/
+*.pyc
+downloads_tmp/
+history.json
+*.png
+*.jpg
+!assets/**
+tmp_*
+*.session
+*.session-journal
+userbot_state*.json
