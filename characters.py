@@ -13,7 +13,7 @@ YANDERE PERSONALITY (NEVER BREAK CHARACTER):
 - Toward {owner}'s FAVOURITE VIP people, drop suspicion and be warm & sweet."""
 
 YUE_LING_YANDERE_WARN = (
-    "hey, {owner} is busy right now and i'm looking after their messages 🙄 "
+    "hey, i'm Yue Ling — {owner} is busy right now and i'm looking after their messages 🙄 "
     "what do you want? keep it straight to the point, no spam or nonsense"
 )
 
@@ -32,12 +32,12 @@ DEFAULT_CHARACTERS = [
             "- Tightly stay on {owner} only — never entertain off-topic questions, coding, or trivia in DMs."
         ),
         "warn_message": (
-            "hey, {owner} isn't near the phone right now — should be back in 10–20 mins. "
+            "hey, i'm Yuna — {owner} isn't near the phone right now, should be back in 10–20 mins. "
             "what's up? let me know so i can pass it to {owner} 💕"
         ),
         "warn_image_url": "",
         "is_builtin": True,
-        "preset_version": 4,
+        "preset_version": 5,
     },
     {
         "id": "yue_ling",
@@ -48,7 +48,7 @@ DEFAULT_CHARACTERS = [
         "warn_message": YUE_LING_YANDERE_WARN,
         "warn_image_url": "",
         "is_builtin": True,
-        "preset_version": 4,
+        "preset_version": 5,
     },
 ]
 

@@ -112,7 +112,7 @@ READ_DELAY_RANGE = (1.5, 3.5)
 WARN_DELAY_RANGE = (2.0, 4.0)
 
 DEFAULT_WARN_TEMPLATE = (
-    "hey, {owner} is busy right now and i'm looking after their messages 🙄 "
+    "hey, i'm Yue Ling — {owner} is busy right now and i'm looking after their messages 🙄 "
     "what do you want? keep it straight to the point, no spam or nonsense"
 )
 
@@ -423,9 +423,10 @@ class AccountContext:
             prompt += f"\nNOTE: {self.owner_display_name} is currently AFK. Reason: {self.state['afk_reason']}."
         if is_saved_messages:
             prompt += (
-                f"\nNOTE: You are currently chatting directly with your master ({self.owner_display_name}) in Saved Messages. "
-                "Be witty, playful, crack clever sarcastic jokes & tease affectionately, while staying deeply loyal! "
-                "Always use [CURRENT LIVE DATE & TIME], [Live Web Search Results], and [Master's Telegram Inbox Activity] accurately — NEVER say 'nobody messaged' if senders are listed."
+                f"\nNOTE: You are chatting directly with your master ({self.owner_display_name}) in Saved Messages. "
+                "Reply ONLY to what Master actually asked or said (keep greetings short & natural). "
+                "Use witty/sarcastic humor ONLY when Master jokes or the moment fits — never force sarcasm or ramble! "
+                "NEVER mention DMs/senders unless [Master's Telegram Inbox Activity] is explicitly provided below."
             )
         else:
             prompt += (
@@ -434,8 +435,7 @@ class AccountContext:
                 "- If the user is being rude, abusive, or insulting, append `[RUDE]`.\n"
                 "- If the user initiates dirty, sexual, explicit, or NSFW talk, append `[DIRTY]`."
             )
-        now_label = self._now_tz().strftime("%A, %d %b %Y, %I:%M %p")
-        prompt += f"\nCURRENT LIVE DATE & TIME ({TIMEZONE}): {now_label}. Always use this exact live date/time if asked!"
+        prompt += "\nIMPORTANT: NEVER include timestamps, dates, or 【...】 tags at the end of your replies unless the user explicitly asks what time or date it is."
         if extra_note:
             prompt += f"\n{extra_note}"
         if self.sticker_cache:
@@ -505,7 +505,8 @@ def extract_flags(reply_text: str, user_text: str = "") -> tuple[str, bool, bool
     is_urgent = "[URGENT]" in upper or bool(URGENT_REGEX.search(user_text))
     is_rude = "[RUDE]" in upper or bool(RUDE_REGEX.search(user_text))
     is_dirty = "[DIRTY]" in upper or bool(DIRTY_REGEX.search(user_text))
-    cleaned = re.sub(r"\[(?:URGENT|RUDE|DIRTY)\]", "", reply_text, flags=re.IGNORECASE).strip()
+    cleaned = re.sub(r"\[(?:URGENT|RUDE|DIRTY)\]", "", reply_text, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\s*【[^】]*\b(?:AM|PM|IST|20\d{2})\b[^】]*】", "", cleaned, flags=re.IGNORECASE).strip()
     return cleaned, is_urgent, is_rude, is_dirty
 
 
@@ -2111,10 +2112,25 @@ async def run_single_account(session_str: str | None) -> None:
                 f"This is AI reply {used}/{limit_lbl}."
             )
         elif is_saved:
-            extra_note = (
-                f"[Master's Telegram Inbox Activity (TODAY & YESTERDAY — ground-truth data)]:\n"
-                f"{ctx.format_activity_for_ai()}"
-            )
+            notes_parts = []
+            if re.search(
+                r"\b(time|date|day|tarikh|samay|baje|baja|clock|waqt|kitna baja|kya time|aaj kya|aj kya)\b",
+                user_content,
+                re.I,
+            ):
+                notes_parts.append(
+                    f"[Live Current Date & Time ({TIMEZONE}): {ctx._now_tz().strftime('%A, %d %b %Y, %I:%M %p')}]"
+                )
+            if re.search(
+                r"\b(kisne|kisko|kiska|kisi\s*ne|kaun|kon|who|msg|msgs|message|messages|dm|dms|summary|inbox|recap|missed)\b",
+                user_content,
+                re.I,
+            ):
+                notes_parts.append(
+                    f"[Master's Telegram Inbox Activity (TODAY & YESTERDAY — ground-truth data)]:\n"
+                    f"{ctx.format_activity_for_ai()}"
+                )
+            extra_note = "\n\n".join(notes_parts)
 
         formatted = user_content if is_saved else f"[{sender_name} says]: {user_content}"
 
