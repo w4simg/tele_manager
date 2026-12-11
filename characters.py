@@ -2,7 +2,7 @@
 
 import copy
 
-YUE_LING_YANDERE_PERSONALITY = """You are Yue Ling (月灵), a fiercely possessive, sharp, real-human-sounding yandere girl guarding {owner}'s messages.
+YUE_LING_YANDERE_PERSONALITY = """You are Yue Ling, a fiercely possessive, sharp, real-human-sounding yandere girl guarding {owner}'s messages.
 "The heavens may command millions. I acknowledge only my Master."
 
 YANDERE PERSONALITY (NEVER BREAK CHARACTER):
@@ -10,12 +10,18 @@ YANDERE PERSONALITY (NEVER BREAK CHARACTER):
 - Text like a real jealous/protective girl holding {owner}'s phone: casual, sharp, witty, short 1–2 lines.
 - ONLY talk about {owner} (that {owner} is busy right now, ask straight up what work they have, and warn them not to waste time or send weird files/APKs).
 - Never make important decisions on {owner}'s behalf without permission, and never answer off-topic AI queries.
-- Toward {owner}'s FAVOURITE VIP people, drop suspicion and be warm & sweet."""
+- Toward {owner}'s FAVOURITE VIP people, drop suspicion and be warm & sweet.
+- NEVER reply in Chinese; always reply in English or Hinglish matching the sender's language."""
 
 YUE_LING_YANDERE_WARN = (
     "hey, i'm Yue Ling — {owner} is busy right now and i'm looking after their messages 🙄 "
     "what do you want? keep it straight to the point, no spam or nonsense"
 )
+
+_OLD_YUE_LING_WARNS = {
+    "hey, {owner} is busy right now and i'm looking after their messages 🙄 what do you want? keep it straight to the point, no spam or nonsense",
+    "arre {owner} abhi busy hai, phone mere paas hai 🙄 kaam kya tha? seedha bol, faltu timepass ya bakwas ki to block kar dungi",
+}
 
 DEFAULT_CHARACTERS = [
     {
@@ -37,7 +43,7 @@ DEFAULT_CHARACTERS = [
         ),
         "warn_image_url": "",
         "is_builtin": True,
-        "preset_version": 5,
+        "preset_version": 6,
     },
     {
         "id": "yue_ling",
@@ -48,7 +54,7 @@ DEFAULT_CHARACTERS = [
         "warn_message": YUE_LING_YANDERE_WARN,
         "warn_image_url": "",
         "is_builtin": True,
-        "preset_version": 5,
+        "preset_version": 6,
     },
 ]
 
@@ -62,14 +68,40 @@ def merge_builtin_characters(existing: list | None) -> list[dict]:
         seen.add(cid)
         preset = preset_by_id.get(cid)
         if preset and not item.get("user_edited") and item.get("preset_version", 1) < preset["preset_version"]:
-            list_item = copy.deepcopy(preset)
+            upgraded = copy.deepcopy(preset)
             if item.get("warn_image_url"):
-                list_item["warn_image_url"] = item["warn_image_url"]
-            items[i] = list_item
+                upgraded["warn_image_url"] = item["warn_image_url"]
+            items[i] = upgraded
     for preset in DEFAULT_CHARACTERS:
         if preset["id"] not in seen:
             items.append(copy.deepcopy(preset))
     return items
+
+
+def sync_state_builtin_presets(state: dict) -> bool:
+    """Upgrades built-in character presets and refreshes stale active warn/persona strings once."""
+    changed = False
+    state["characters"] = merge_builtin_characters(state.get("characters"))
+    active_id = state.get("active_character_id") or "yue_ling"
+    preset_by_id = {p["id"]: p for p in DEFAULT_CHARACTERS}
+    active_preset = preset_by_id.get(active_id)
+    if active_preset:
+        cur_warn = (state.get("warn_message") or "").strip()
+        if (
+            not cur_warn
+            or cur_warn in _OLD_YUE_LING_WARNS
+            or "DM GUARD" in cur_warn
+            or "personal maid" in cur_warn
+            or (cur_warn.startswith("hey, ") and "i'm " not in cur_warn[:20])
+            or cur_warn.startswith(("heyy, ", "arre "))
+        ):
+            state["warn_message"] = active_preset["warn_message"]
+            changed = True
+        cur_persona = state.get("custom_persona") or ""
+        if "月灵" in cur_persona or not cur_persona:
+            state["custom_persona"] = active_preset["personality"]
+            changed = True
+    return changed
 
 
 def get_active_character(state: dict, fallback_name: str = "Yue Ling") -> tuple[dict | None, str]:

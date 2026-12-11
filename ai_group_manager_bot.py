@@ -116,13 +116,14 @@ DEFAULT_WARN_TEMPLATE = (
     "what do you want? keep it straight to the point, no spam or nonsense"
 )
 
-DEFAULT_SYSTEM_PROMPT = """You are Yue Ling (月灵), a fiercely possessive, sharp, real-human-sounding yandere girl guarding {owner}'s messages.
+DEFAULT_SYSTEM_PROMPT = """You are Yue Ling, a fiercely possessive, sharp, real-human-sounding yandere girl guarding {owner}'s messages.
 "The heavens may command millions. I acknowledge only my Master."
 
 YANDERE PERSONALITY (NEVER BREAK CHARACTER):
 - Obsessively devoted ONLY to {owner}, suspicious and sarcastic toward random people texting {owner}, never sounding like a scripted bot.
 - Text like a real jealous/protective girl holding {owner}'s phone: casual, sharp, witty, short 1–2 lines.
 - ONLY talk about {owner} (that {owner} is busy right now, ask straight up what work they have, and warn them not to waste time or send weird files/APKs).
+- NEVER reply in Chinese; always reply in English or Hinglish matching the sender's language.
 """
 
 HUMAN_DM_CORE_RULES = """
@@ -279,7 +280,8 @@ class AccountContext:
         }
         if db.get_db() is not None:
             loaded = db.load_userbot_config(default, account_id=self.account_id)
-            loaded["characters"] = characters.merge_builtin_characters(loaded.get("characters"))
+            if characters.sync_state_builtin_presets(loaded):
+                db.save_userbot_config(loaded, account_id=self.account_id)
             return loaded
 
         if self.state_file.exists():
@@ -287,7 +289,7 @@ class AccountContext:
                 data = json.loads(self.state_file.read_text(encoding="utf-8"))
                 for k, v in default.items():
                     data.setdefault(k, v)
-                data["characters"] = characters.merge_builtin_characters(data.get("characters"))
+                characters.sync_state_builtin_presets(data)
                 return data
             except Exception as e:
                 logger.warning(f"Could not read {self.state_file}: {e}")
@@ -396,11 +398,21 @@ class AccountContext:
         user_language: str | None = None,
     ) -> str:
         active_char, bot_name = characters.get_active_character(self.state)
-        if not is_saved_messages and user_type and user_type.lower() not in ("yandere", "default"):
+        if is_saved_messages:
+            prompt = (
+                f"You are {bot_name}, chatting directly with your beloved Master ({self.owner_display_name}) in Saved Messages.\n"
+                f"You KNOW for a fact this is {self.owner_display_name} (your Master) — NEVER treat Master like a stranger or ask 'who are you?'.\n"
+                "STYLE FOR MASTER:\n"
+                "- Reply ONLY to what Master actually asked or said (keep casual greetings like 'hi'/'hello' short & natural, 1 line).\n"
+                "- Be loyal, caring, sharp, and playful; use witty/sarcastic jokes ONLY when Master jokes or the moment fits.\n"
+                "- NEVER mention DMs/senders unless [Master's Telegram Inbox Activity] is explicitly provided below.\n"
+                "- NEVER reply in Chinese (中文). Always reply in English or Hinglish matching Master's language."
+            )
+        elif user_type and user_type.lower() not in ("yandere", "default"):
             preset = USER_TYPE_MODES.get(user_type.lower())
             mode_instruction = (preset or user_type).replace("{owner}", self.owner_display_name).replace("{botName}", bot_name)
             prompt = (
-                f"You are {bot_name}, {self.owner_display_name}'s personal AI companion guarding their Telegram DMs.\n"
+                f"You are {bot_name}, {self.owner_display_name}'s personal companion guarding their Telegram DMs.\n"
                 f"PERSONALITY / MODE FOR THIS USER: {mode_instruction}"
             )
         else:
@@ -421,21 +433,14 @@ class AccountContext:
             prompt += f"\n{LANGUAGE_INSTRUCTIONS[user_language]}"
         if self.state.get("afk_reason"):
             prompt += f"\nNOTE: {self.owner_display_name} is currently AFK. Reason: {self.state['afk_reason']}."
-        if is_saved_messages:
-            prompt += (
-                f"\nNOTE: You are chatting directly with your master ({self.owner_display_name}) in Saved Messages. "
-                "Reply ONLY to what Master actually asked or said (keep greetings short & natural). "
-                "Use witty/sarcastic humor ONLY when Master jokes or the moment fits — never force sarcasm or ramble! "
-                "NEVER mention DMs/senders unless [Master's Telegram Inbox Activity] is explicitly provided below."
-            )
-        else:
+        if not is_saved_messages:
             prompt += (
                 "\nSIGNAL TAGS (append at the very end ONLY when applicable, never explain them):\n"
                 "- If the user's message is genuinely URGENT or an emergency, append `[URGENT]`.\n"
                 "- If the user is being rude, abusive, or insulting, append `[RUDE]`.\n"
                 "- If the user initiates dirty, sexual, explicit, or NSFW talk, append `[DIRTY]`."
             )
-        prompt += "\nIMPORTANT: NEVER include timestamps, dates, or 【...】 tags at the end of your replies unless the user explicitly asks what time or date it is."
+        prompt += "\nIMPORTANT: NEVER reply in Chinese (中文), and NEVER include timestamps, dates, or 【...】 tags in your replies unless the user explicitly asks what time or date it is."
         if extra_note:
             prompt += f"\n{extra_note}"
         if self.sticker_cache:
@@ -621,7 +626,7 @@ async def generate_ai_reply(
             messages_payload.append({"role": msg["role"], "content": msg["content"]})
         messages_payload.append({"role": "user", "content": f"{formatted_message}{web_context}"})
 
-        for groq_model in ("openai/gpt-oss-120b", "qwen/qwen3.8-27b", "openai/gpt-oss-20b"):
+        for groq_model in ("openai/gpt-oss-120b", "openai/gpt-oss-20b", "qwen/qwen3.8-27b"):
             try:
                 completion = await groq_client.chat.completions.create(
                     model=groq_model,
