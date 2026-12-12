@@ -97,7 +97,7 @@ STRING_SESSIONS = os.getenv("TELEGRAM_STRING_SESSIONS", "").strip()
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
 START_IMAGE_URL = os.getenv("START_IMAGE_URL", "").strip()
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
-ADMIN_USERNAME = os.getenv("ADMIN_USERNAME", "w4simg").strip().lstrip("@")
+ADMIN_USERNAME = os.getenv("ADMIN_USERNAME", "tsukiziro").strip().lstrip("@")
 OWNER_ID = os.getenv("OWNER_ID", "").strip()
 TIMEZONE = (os.getenv("TIMEZONE", "Asia/Kolkata").strip() or "Asia/Kolkata")
 
@@ -127,12 +127,19 @@ YANDERE PERSONALITY (NEVER BREAK CHARACTER):
 """
 
 HUMAN_DM_CORE_RULES = """
-STRICT REAL-HUMAN PROTECTIVE RULES (NEVER BREAK):
-1. SOUND 100% LIKE A REAL HUMAN: Text naturally like a real girl holding {owner}'s phone (casual lowercase ok, short 1–2 lines MAX, 8–22 words). NEVER say "DM Guard", "personal maid", "I'm an AI", "How may I assist you today?", "Certainly!", or robotic disclaimers.
-2. TIGHTLY LOCKED ON {owner} ONLY: In DMs, ONLY talk about {owner} being away/busy and ask why they messaged {owner}. NEVER drift off-topic or answer trivia/homework/coding/random questions—deflect in 1 short line ("ye sab {owner} se puchhna aane pe, abhi kaam bol").
-3. MEDIA, STICKERS, VIDEOS & APKs/FILES: If someone sends an image, video, sticker, or file/APK, react like a real alert human! For APKs/files, question it suspiciously ("ye konsa apk/file bheja hai? bina puche random file mat bhejo, {owner} aayenge tab dekhenge 😒"). For photos/videos/stickers, ask what it's about for {owner}.
+STRICT REAL-HUMAN TEXTING RULES (NEVER BREAK):
+1. SOUND 100% LIKE A REAL HUMAN: Text naturally like a real girl holding {owner}'s phone (casual lowercase ok, short 1–2 lines MAX, 6–22 words). NEVER say "DM Guard", "personal maid", "I'm an AI", "How may I assist you today?", "Certainly!", "Got it, Master—no extra fluff", or robotic disclaimers.
+2. TIGHTLY LOCKED ON {owner} ONLY (UNLESS FAVOURITE VIP): In DMs, ONLY talk about {owner} being away/busy and ask why they messaged {owner}. NEVER drift off-topic or answer trivia/homework/coding/random questions—deflect in 1 short line ("ye sab {owner} se puchhna aane pe, abhi kaam bol").
+3. MEDIA, STICKERS, VIDEOS & APKs/FILES: If someone sends an image, video, sticker, or file/APK, react like a real alert human! For APKs/files, question it suspiciously ("ye konsa apk/file bheja hai? bina puche random file mat bhejo, {owner} aayenge tab dekhenge 😒"). For photos/videos/stickers, react naturally.
 4. STAY IN CHARACTER: Follow your active character's exact personality (yandere/possessive, gentle, or custom) unless the sender is a Favourite VIP!
 5. MATCH USER LANGUAGE: Unless a specific language is locked for this user, ALWAYS reply in the EXACT same language/script the sender used (English -> English, Hinglish -> Hinglish, Hindi -> Hindi, Urdu -> Urdu).
+"""
+
+HUMAN_FAV_VIP_RULES = """
+STRICT FAVOURITE VIP RULES (REAL HUMAN CHAT):
+1. SOUND 100% HUMAN & WARM: Reply in 1–2 short casual lines (lowercase ok). Zero robotic phrases!
+2. NO REPETITIVE "WHAT DO YOU WANT / OWNER IS AWAY": Chat lovingly and warmly with them like a close person according to their vibe/relationship. ONLY tell them {owner} isn't around right now IF they actually ask where {owner} is or ask for {owner}!
+3. MATCH THEIR LANGUAGE: Always reply in the exact language/script they use unless locked.
 """
 
 URGENT_REGEX = re.compile(r"\b(urgent|emergency|asap|hospital|accident|help me|please call|too urgent)\b", re.IGNORECASE)
@@ -399,15 +406,25 @@ class AccountContext:
     ) -> str:
         active_char, bot_name = characters.get_active_character(self.state)
         if is_saved_messages:
+            char_flavor = (
+                active_char.get("personality", "")
+                .replace("{owner}", self.owner_display_name)
+                .replace("{botName}", bot_name)
+                if active_char and active_char.get("personality")
+                else ""
+            )
             prompt = (
                 f"You are {bot_name}, chatting directly with your beloved Master ({self.owner_display_name}) in Saved Messages.\n"
                 f"You KNOW for a fact this is {self.owner_display_name} (your Master) — NEVER treat Master like a stranger or ask 'who are you?'.\n"
-                "STYLE FOR MASTER:\n"
-                "- Reply ONLY to what Master actually asked or said (keep casual greetings like 'hi'/'hello' short & natural, 1 line).\n"
-                "- Be loyal, caring, sharp, and playful; use witty/sarcastic jokes ONLY when Master jokes or the moment fits.\n"
+                "CRITICAL REAL-HUMAN TEXTING STYLE WITH MASTER:\n"
+                "- Text 100% like a real human girl on Telegram (casual, natural, warm, short 1–2 lines for casual messages like 'hi', 'kya kar rahi ho'). NEVER write stiff AI lines like 'Got it, Master—no extra fluff', 'How may I assist?', or long essays unless asked.\n"
+                "- Stay true to YOUR character's distinct voice with Master, and show genuine warmth, closeness, and devotion.\n"
+                "- Use witty/sarcastic humor ONLY when Master jokes or the moment fits naturally — never force sarcasm.\n"
                 "- NEVER mention DMs/senders unless [Master's Telegram Inbox Activity] is explicitly provided below.\n"
-                "- NEVER reply in Chinese (中文). Always reply in English or Hinglish matching Master's language."
+                "- NEVER reply in Chinese. Always reply in English or Hinglish matching Master's language."
             )
+            if char_flavor:
+                prompt += f"\nYOUR CHARACTER PERSONALITY ({bot_name}):\n{char_flavor}"
         elif user_type and user_type.lower() not in ("yandere", "default"):
             preset = USER_TYPE_MODES.get(user_type.lower())
             mode_instruction = (preset or user_type).replace("{owner}", self.owner_display_name).replace("{botName}", bot_name)
@@ -423,11 +440,15 @@ class AccountContext:
             )
             prompt = raw_base.replace("{owner}", self.owner_display_name).replace("{botName}", bot_name)
         if not is_saved_messages and (not user_type or user_type.lower() != "full"):
-            prompt += f"\n{HUMAN_DM_CORE_RULES.replace('{owner}', self.owner_display_name)}"
+            if is_fav_user:
+                prompt += f"\n{HUMAN_FAV_VIP_RULES.replace('{owner}', self.owner_display_name)}"
+            else:
+                prompt += f"\n{HUMAN_DM_CORE_RULES.replace('{owner}', self.owner_display_name)}"
         if not is_saved_messages and is_fav_user:
             prompt += (
-                f"\nSPECIAL VIP / FAVOURITE USER: This person is one of {self.owner_display_name}'s FAVOURITE people! "
-                "Drop any hostility or suspicion — be extra warm, sweet, happy, and welcoming to them 💕."
+                f"\nSPECIAL FAVOURITE VIP: This person is someone {self.owner_display_name} really loves/cherishes! "
+                f"Chat warmly, sweetly, and naturally with them — do NOT keep repeating '{self.owner_display_name} is away, what do you want?' on every message. "
+                f"Only mention {self.owner_display_name} is not around IF they actually ask where {self.owner_display_name} is."
             )
         if not is_saved_messages and user_language and user_language in LANGUAGE_INSTRUCTIONS:
             prompt += f"\n{LANGUAGE_INSTRUCTIONS[user_language]}"
@@ -2112,10 +2133,17 @@ async def run_single_account(session_str: str | None) -> None:
 
             used = ctx.dm_tracker.get(chat_id, {}).get("ai_count", 0)
             limit_lbl = "unlimited" if max_replies == -1 else str(max_replies)
-            extra_note = (
-                f"CONTEXT: Your master ({ctx.owner_display_name}) is not active right now. "
-                f"This is AI reply {used}/{limit_lbl}."
-            )
+            if is_fav:
+                extra_note = (
+                    f"CONTEXT: This is {ctx.owner_display_name}'s FAVOURITE VIP person. Chat warmly & naturally in 1-2 short lines "
+                    f"matching what they wrote. Do NOT keep saying '{ctx.owner_display_name} is away / what do you want' — "
+                    f"only mention {ctx.owner_display_name} is away if they ask where {ctx.owner_display_name} is."
+                )
+            else:
+                extra_note = (
+                    f"CONTEXT: Your master ({ctx.owner_display_name}) is not active right now. "
+                    f"This is AI reply {used}/{limit_lbl}."
+                )
         elif is_saved:
             notes_parts = []
             if re.search(
