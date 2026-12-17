@@ -76,7 +76,7 @@ def sign_jwt(extra: dict | None = None) -> tuple[str, int]:
 
 def verify_jwt(token: str) -> dict | None:
     secret = _get_jwt_secret()
-    if not secret or not token:
+    if not secret or not token or not token.isascii():
         return None
     parts = token.split(".")
     if len(parts) != 3:
@@ -88,9 +88,15 @@ def verify_jwt(token: str) -> dict | None:
         return None
     try:
         payload = json.loads(_unb64url(payload_part).decode("utf-8"))
+        header = json.loads(_unb64url(header_part).decode("utf-8"))
     except Exception:
         return None
-    if payload.get("exp") and int(payload["exp"]) < int(time.time()):
+    if (
+        not isinstance(header, dict) or header.get("alg") != "HS256"
+        or not isinstance(payload, dict) or payload.get("service") != "telegram"
+        or payload.get("role") != "admin" or payload.get("sub") != _get_admin_user()
+        or type(payload.get("exp")) is not int or payload["exp"] <= int(time.time())
+    ):
         return None
     return payload
 
