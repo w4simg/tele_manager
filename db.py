@@ -76,6 +76,7 @@ def save_userbot_config(config: dict[str, Any], account_id: str = "config") -> N
     doc_id = account_id if account_id == "config" else f"config_{account_id}"
     try:
         payload = {
+            "studio": config.get("studio") or {},
             "global_paused": bool(config.get("global_paused", False)),
             "paused_chats": list(config.get("paused_chats", [])),
             "whitelisted_chats": list(config.get("whitelisted_chats", [])),

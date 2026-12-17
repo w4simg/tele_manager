@@ -20,6 +20,7 @@ from telethon.sessions import StringSession
 
 import auth_utils
 import characters
+import studio
 import db
 
 logger = logging.getLogger("yuno_web_api")
@@ -113,6 +114,7 @@ def _normalize_contact_key(raw: Any) -> str:
 
 def _serialize_state(state: dict) -> dict:
     return {
+        "studio": studio.studio_config(state.get("studio")),
         "global_paused": bool(state.get("global_paused", False)),
         "paused_chats": list(state.get("paused_chats", [])),
         "whitelisted_chats": list(state.get("whitelisted_chats", [])),
@@ -137,6 +139,7 @@ def _serialize_state(state: dict) -> dict:
 
 def _default_state_dict() -> dict:
     return {
+        "studio": {},
         "global_paused": False,
         "paused_chats": [],
         "whitelisted_chats": [],
@@ -160,6 +163,8 @@ def _default_state_dict() -> dict:
 
 
 def _apply_state_patch(state: dict, patch: dict, allowed_langs: dict[str, str]) -> None:
+    if "studio" in patch:
+        state["studio"] = studio.studio_config(patch["studio"])
     if "global_paused" in patch:
         state["global_paused"] = bool(patch["global_paused"])
     if "warn_enabled" in patch:
@@ -364,6 +369,7 @@ def register_api_routes(web_app: web.Application, bridge: dict[str, Any]) -> Non
                 {
                     "ok": True,
                     "accountId": account_id,
+                    "insights": studio.report(account_id),
                     "isLive": True,
                     "ownerName": ctx.owner_display_name,
                     "state": _serialize_state(ctx.state),
@@ -375,6 +381,7 @@ def register_api_routes(web_app: web.Application, bridge: dict[str, Any]) -> Non
             {
                 "ok": True,
                 "accountId": account_id,
+                "insights": studio.report(account_id),
                 "isLive": False,
                 "ownerName": None,
                 "state": _serialize_state(state),
@@ -549,6 +556,9 @@ def register_api_routes(web_app: web.Application, bridge: dict[str, Any]) -> Non
         if target.get("is_builtin"):
             return _json_response(request, {"error": "Built-in characters cannot be deleted"}, status=400)
         state["characters"] = [c for c in chars if c.get("id") != char_id]
+        config = studio.studio_config(state.get("studio"))
+        config["profiles"] = [p for p in config["profiles"] if p["id"] != char_id]
+        state["studio"] = config
         if state.get("active_character_id") == char_id:
             state["active_character_id"] = "yuna"
         if ctx:

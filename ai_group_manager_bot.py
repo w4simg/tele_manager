@@ -53,6 +53,7 @@ from telethon.tl.types import (
 )
 
 import characters
+import studio
 import cloner
 import db
 import web_api
@@ -152,7 +153,7 @@ DIRTY_REGEX = re.compile(
     re.IGNORECASE,
 )
 
-groq_client = AsyncGroq(api_key=GROQ_API_KEY) if GROQ_API_KEY else None
+groq_client = AsyncGroq(max_retries=0, api_key=GROQ_API_KEY) if GROQ_API_KEY else None
 
 ALLOWED_LANGUAGES = {
     "1": "hindi",
@@ -282,6 +283,7 @@ class AccountContext:
             "warn_image_url": None,
             "max_ai_replies": 5,
             "afk_reason": None,
+            "studio": {},
             "active_character_id": "yue_ling",
             "characters": characters.merge_builtin_characters(None),
         }
@@ -315,14 +317,14 @@ class AccountContext:
             logger.warning(f"Could not save {self.state_file}: {e}")
 
     def get_history(self, chat_id: int) -> list[dict]:
-        key = str(chat_id)
+        key = f"{chat_id}:{self.state.get('active_character_id')}"
         if key in self.chat_histories:
             self.chat_histories.move_to_end(key)
             return self.chat_histories[key]
         return []
 
-    def add_history(self, chat_id: int, role: str, content: str) -> None:
-        key = str(chat_id)
+    def add_history(self, chat_id: int, role: str, content: str, character=None) -> None:
+        key = f"{chat_id}:{character or self.state.get('active_character_id')}"
         if key not in self.chat_histories:
             self.chat_histories[key] = []
         else:
@@ -604,7 +606,7 @@ async def load_sticker_pack_into_cache(
 
 
 async def transcribe_voice_note(voice_bytes: bytes) -> str:
-    if not groq_client or not voice_bytes:
+    if not groq_client or not voice_bytes or not studio.reserve_provider():
         return ""
     try:
         bio = io.BytesIO(voice_bytes)
@@ -630,6 +632,10 @@ async def generate_ai_reply(
     is_fav_user: bool = False,
     user_language: str | None = None,
 ) -> str:
+    tone = studio.begin_reply(ctx.account_id, ctx.state, formatted_message)
+    fallback = "Daily AI limit reached." if is_saved_messages else f"Please leave a note for {ctx.owner_display_name}."
+    if tone is None:
+        return fallback
     system_prompt = ctx.build_system_prompt(
         is_saved_messages=is_saved_messages,
         extra_note=extra_note,
@@ -637,6 +643,8 @@ async def generate_ai_reply(
         is_fav_user=is_fav_user,
         user_language=user_language,
     )
+    character = ctx.state.get("active_character_id")
+    system_prompt += tone
     history = ctx.get_history(chat_id)
 
     web_context = ""
@@ -654,6 +662,8 @@ async def generate_ai_reply(
 
         for groq_model in ("openai/gpt-oss-120b", "openai/gpt-oss-20b", "qwen/qwen3.8-27b"):
             try:
+                if not studio.reserve_provider():
+                    break
                 completion = await groq_client.chat.completions.create(
                     model=groq_model,
                     messages=messages_payload,
@@ -662,14 +672,16 @@ async def generate_ai_reply(
                 )
                 reply = completion.choices[0].message.content or ""
                 if reply:
-                    ctx.add_history(chat_id, "user", formatted_message)
-                    ctx.add_history(chat_id, "assistant", reply)
+                    ctx.add_history(chat_id, "user", formatted_message, character)
+                    ctx.add_history(chat_id, "assistant", reply, character)
+                    studio.finish_reply(ctx.account_id, True)
                     return reply
             except Exception as e:
                 logger.warning(f"Groq model {groq_model} failed: {e}")
                 continue
 
-    return "ugh something broke in my brain... check GROQ_API_KEY 😭"
+    studio.finish_reply(ctx.account_id, False)
+    return "AI is unavailable right now." if is_saved_messages else fallback
 
 
 async def send_reply_with_sticker(
@@ -1697,7 +1709,9 @@ async def run_single_account(session_str: str | None) -> None:
             await notify_saved(f"📝 **DM Recap (`{chat_id}`):**\n{summary}")
 
         elif cmd == "clear":
-            ctx.chat_histories.pop(str(chat_id), None)
+            for key in list(ctx.chat_histories):
+                if key.startswith(f"{chat_id}:"):
+                    ctx.chat_histories.pop(key, None)
             ctx.dm_tracker.pop(chat_id, None)
             await clean_command_msg(event)
             await notify_saved(f"🧹 Cleared RAM memory & DM counter for `{chat_id}`.")
@@ -2010,7 +2024,7 @@ async def run_single_account(session_str: str | None) -> None:
             sender_keys.append(sender_username.lower())
 
         if not is_saved:
-            if ctx.state["global_paused"] or ctx.is_paused_chat(chat_id, sender_keys):
+            if not studio.on_duty(ctx.state) or ctx.state["global_paused"] or ctx.is_paused_chat(chat_id, sender_keys):
                 return
 
         # DM-only: ignore all groups and channels
@@ -2216,6 +2230,7 @@ async def run_single_account(session_str: str | None) -> None:
             except Exception:
                 pass
 
+        reply = None
         try:
             async with client.action(chat_id, "typing"):
                 reply = await generate_ai_reply(
@@ -2240,17 +2255,18 @@ async def run_single_account(session_str: str | None) -> None:
             return
         except Exception as e:
             logger.warning(f"Typing action failed in {chat_id}: {e}")
-            reply = await generate_ai_reply(
-                ctx=ctx,
-                chat_id=chat_id,
-                formatted_message=formatted,
-                is_saved_messages=is_saved,
-                use_web_search=wants_search,
-                extra_note=extra_note,
-                user_type=user_type,
-                is_fav_user=is_fav,
-                user_language=user_lang,
-            )
+            if reply is None:
+                reply = await generate_ai_reply(
+                    ctx=ctx,
+                    chat_id=chat_id,
+                    formatted_message=formatted,
+                    is_saved_messages=is_saved,
+                    use_web_search=wants_search,
+                    extra_note=extra_note,
+                    user_type=user_type,
+                    is_fav_user=is_fav,
+                    user_language=user_lang,
+                )
 
         cleaned_reply, is_urgent, is_rude, is_dirty = extract_flags(reply, user_content)
 
